@@ -70,5 +70,5 @@ git diff --check -> 通过
 
 - 本地开发仓库为 `D:\deepseek-chat-delete`，profile 中 `node_modules/dsh-session-cleaner-thao712` 为指向它的 Junction；改动后必须完全重启 Harness 才加载新 bundle。
 - 测试夹具的 `archivedSessionIds` 保持动态 getter，`detachSession` 同步更新 `workspace.sessionIds`。
-- v1.x 市场截图已移除（`docs/screenshots/` 与 `screenshots.json` 均不再随包分发）；v2.0.0 的侧边栏快捷删除和「设置 → 会话清理」页面需要在真实 Harness 中重新截取，之后再恢复 `screenshots.json`。
+- v1.x 市场截图已移除（`docs/screenshots/` 与 `screenshots.json` 均不再随包分发）；按用户决定，2.0.0 市场条目不再配截图，只保留文字介绍，不恢复 `screenshots.json`。
 - 2.0.0 市场介绍更新 PR：<https://github.com/awesome-dsh-plugin/awesome-dsh-plugin/pull/21462>；合并后由 nightly 构建刷新文案。

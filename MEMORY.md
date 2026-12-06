@@ -2,7 +2,7 @@
 
 最后更新：2026-12-06
 
-当前版本：`2.0.0`（从 `1.10.0` 重构精简）
+当前版本：`2.0.0`（从 `1.10.0` 重构精简；GitHub `main` 提交 `ee2b8f6`）
 
 本文件记录已确认的架构决策、精简边界与验证基线。下次修改前先读这里，再查看 `OPTIMIZATION_PLAN.md`。
 
@@ -71,3 +71,4 @@ git diff --check -> 通过
 - 本地开发仓库为 `D:\deepseek-chat-delete`，profile 中 `node_modules/dsh-session-cleaner-thao712` 为指向它的 Junction；改动后必须完全重启 Harness 才加载新 bundle。
 - 测试夹具的 `archivedSessionIds` 保持动态 getter，`detachSession` 同步更新 `workspace.sessionIds`。
 - v1.x 市场截图已移除（`docs/screenshots/` 与 `screenshots.json` 均不再随包分发）；v2.0.0 的侧边栏快捷删除和「设置 → 会话清理」页面需要在真实 Harness 中重新截取，之后再恢复 `screenshots.json`。
+- 2.0.0 市场介绍更新 PR：<https://github.com/awesome-dsh-plugin/awesome-dsh-plugin/pull/21462>；合并后由 nightly 构建刷新文案。

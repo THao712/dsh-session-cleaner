@@ -1,133 +1,73 @@
 # 开发记忆：会话清理插件
 
-最后更新：2026-11-17
+最后更新：2026-12-06
 
-当前版本：`1.10.0`（本轮代码提交 `62397ca`，上一轮 `0f3031f`）
+当前版本：`2.0.0`（从 `1.10.0` 重构精简）
 
-配套插件：`@local/session-archive` `1.3.0`（[GitHub](https://github.com/THao712/dsh-session-archive)）
+本文件记录已确认的架构决策、精简边界与验证基线。下次修改前先读这里，再查看 `OPTIMIZATION_PLAN.md`。
 
-本文件记录已经确认的架构决策、完成记录和仍然缺少的证据。下次修改前先读这里，再读 `OPTIMIZATION_PLAN.md` 中剩余的待办。
+## 项目定位（v2.0.0）
 
-## 项目定位
+DeepSeek Harness 的轻量级会话清理插件，定位为**类网页端删除对话**：彻底清除已归档会话的 Harness 内部数据，**物理隔离用户工作区，100% 保留所有产出（代码、PDF、文档、`conversations/` 等）**。
 
-DeepSeek Harness 的会话清理插件。设置页列出已归档会话和对话目录，先预览、再两次确认，删除会话日志、投影检查点、仅被这些会话引用的附件、溢出目录、工作区文件，以及可选的 session-archive 对话目录。
+## 2.0.0 精简决策（对比 1.10.0）
 
-## 发布位置
+为了消除过度复杂化并彻底杜绝误删用户产出，2.0.0 做了以下架构裁剪：
 
-- 会话清理：<https://github.com/THao712/dsh-session-cleaner>
-- 配套归档：<https://github.com/THao712/dsh-session-archive>（`1.3.0`，提交 `694c7b6`）
-- GitHub 安装命令使用 HTTPS 地址：`https://github.com/THao712/dsh-session-archive.git`；`github:` shorthand 在部分机器的 npm Git 配置下会走 SSH 并失败。
-- 公开版 session-archive 的 `roots: []` 只处理目录名以 `default-workspace` 结尾的默认工作区；项目工作区必须显式加入 `roots`，避免在仓库里生成 `conversations/`。
-- 安装 session-cleaner 不会自动安装 session-archive；两者是独立 bundle。
-- 市场展示：仓库根 `screenshots.json` 指向 `docs/screenshots/session-list.png`、`docs/screenshots/cleanup-options.png` 和 `docs/screenshots/preview-and-folders.png`；目录条目 PR 为 <https://github.com/awesome-dsh-plugin/awesome-dsh-plugin/pull/16969>。市场通常在 PR 合并后的下一次 nightly 构建读取截图与文案。
+- **彻底移除工作区文件删除**：删除 `workspaceFiles`、`scanCreated`、文件时间窗扫描、保护前缀黑名单与文件预览勾选列表；代码里不再存在任何删除工作区文件的逻辑。
+- **彻底解耦 `session-archive`**：删除独立的“对话目录”管理面板、`folders`/`folders-delete` 接口、`conversations/index.json` 合并写和 `.index.lock` 锁协议、`project-path` 启发式目录猜测。
+- **移除重型历史任务与恢复模式**：删除 `session-cleaner-journal.json`、`session-cleaner-journal-history/`、`recoveryMode` 及前端任务轮询；日志失败时会话仍保留在列表直接重试，记账失败/已打开会话沿用轻量 `pending` 启动收尾。
+- **移除全局 `request-images` 缓存开关与 7 项范围复选框**：界面零配置，删除默认全清会话自身内部数据（日志、检查点、独占附件、溢出目录、记账）。
+- **双入口统一引擎**：
+  - **快捷删除**：通过 `ctx.inject(['contextMenus', 'workspaces'])` 注册 `target: 'session'` 的侧边栏「…」/右键菜单项（`order: 650`、`afterContent: true`、`danger: true`），**仅对 `archivedSessionIds` 中的灰色已归档会话显示**（未归档不显示，运行中禁用），配合 `shell.overlay` 原生确认弹窗与 `contextMenus.notify` Toast 反馈；
+  - **批量删除**：设置页 `settings.section` 单页列表，支持单条行内确认与批量删除确认，行内保留简化版“打开工作区目录”图标（直接打开 `cwd` 或 `workspace.path`）；
+  - 两侧共用完全一致的 `prepare` → `delete` Host 引擎，并同步 `pending` 状态与列表刷新。
 
 ## 不可破坏的安全约束
 
-- 浏览器只提交选择项，不提交权威路径；Host 在预览和执行时都重新推导候选。
-- 只处理已归档会话。运行中的会话拒绝删除；已加载但空闲的会话可以删除文件，工作区/归档记账延后到下次启动。
-- 工作区外、受保护路径、symlink/Junction 链、共享引用、引用状态未知的文件/附件不可删除。
-- 预览 token 绑定会话 revision、文件身份、日志清单、目录递归清单、选项和候选集合；执行前重新计算。
-- 删除顺序：先解析并校验日志目录，再处理检查点与日志；所有日志结果确定后才处理对话目录和 detach/unarchive。日志定位失败不得删除检查点或归档记账。
-- 恢复旧任务只重新预览、重新确认，不自动重放删除。
+- **绝不触碰工作区文件与目录**：所有删除路径仅来自白名单推导（`<DSH_HOME>/sessions`、`<DSH_HOME>/storages/session_projcache/sessions`、`<DSH_HOME>/attachments/v1`、`spillStore.root` / `tmpdir()/dsh-spill-*`）。
+- **Host 拥有唯一路径权威**：浏览器只提交会话 ID、单次 `confirmToken` 和 `confirmed: true`。
+- **只处理已归档会话**：运行中（`agent.status === 'running'`）拒绝删除；已加载但空闲（`open`）可立即删文件，记账写入 `pending` 延后到下次启动收尾。
+- **严格校验与防穿越**：`isSafeSessionId`、`assertOwnedSessionDirectory`、`hasSymlinkAncestor`、附件仅认 `sha256:<64hex>`、spill 仅认对应 `session-<sha256[0..12]>`。
+- **删除顺序**：先定位并校验日志目录（仅 `ENOENT` 为缺失，`EACCES`/`EPERM`/I/O 为错误并保留检查点与归档记录），再删检查点与日志；日志全部确定后再更新记账并清理独占附件与溢出目录。批量部分失败时，存活会话引用的附件与溢出目录必须保留。
+- **确认 token 防并发与防篡改**：`prepare` 生成短期单次 `confirmToken`，绑定会话 revision、日志清单摘要、检查点、附件与溢出目录；执行时加锁并重新推导核对。
 
-## 两把锁
+## 跨进程清理锁
 
-### 清理锁
+`<DSH_HOME>/session-cleaner.lock`，保护 `delete` 与启动 `finalizePending()`：
 
-`<DSH_HOME>/session-cleaner.lock`，保护会话清理与目录清理的整个执行过程。
+- 使用 `open(path, 'wx')` 写入 owner（`pid`/`token`/`startedAt`）；空/半成品锁在宽限期内返回 `cleanup-locked`。
+- 仅在确认 PID 已退出（或同进程无活跃锁记录）时，先重命名隔离、核对 `dev/ino/size/mtime/birthtime` 和内容后再清理陈旧锁。
+- 释放时核对 `token`，只移除自己的锁；同进程通过 `globalThis[Symbol.for('dsh.session-cleaner.active-locks')]` 识别活跃实例。
 
-- 通过创建描述符写入 owner；空文件或未写完的 JSON 视为“创建中”，等待后返回 `cleanup-locked`。
-- 只有确认 PID 退出才接管陈旧锁；接管先重命名隔离，再核对 `dev/ino/size/mtime/birthtime` 和锁内容。
-- 释放时核对 token，只移除自己的锁。
-- 启动恢复使用同一把锁；另一个进程仍持锁时保留 `running` journal。
-- 同进程用 `globalThis` 注册表识别仍在执行的模块实例，避免插件重载后自我抢锁。
+## Pending 延迟收尾
 
-### 索引锁
+`<DSH_HOME>/session-cleaner-pending.json`（与 1.x 格式完全兼容）：
 
-`<workspace>/conversations/.index.lock`，由清理插件和 session-archive 共用。
+- 已加载但空闲的会话删完文件后写入 `pending`，或 `detach`/`unarchive`/`unpin` 失败时写入 `pending`。
+- 启动时 `runStartupFinalization()` 获取清理锁后执行 `finalizePending()`：
+  - 若会话仍打开或运行中，继续保留；
+  - 若日志无法读取，保留下次重试；
+  - 若日志重新出现，取消延迟收尾（不 detach/unarchive），保护恢复或新日志；
+  - 确认日志仍缺失时执行 `detachSession` / `unarchiveSession` / `unpinSession`。
 
-- 保护 `conversations/index.json` 的读取-合并-原子替换。
-- **没有租约，没有按年龄接管**。持有者 PID 仍存活时，无论任务耗时多久都保持锁；只有确认进程退出才恢复。
-- 内容不完整时按创建窗口等待；陈旧文件通过重命名、身份核对后清理。
-- 索引更新使用“对最新快照重新应用删除”的合并方式：外部新增、字段更新、外部删除都保留；失败写入报告和 journal warning。
+## API 概览（`POST /dsh-session-cleaner/api`）
 
-## Journal
-
-`<DSH_HOME>/session-cleaner-journal.json` 是最近任务，`session-cleaner-journal-history/` 是历史。
-
-- 版本 2，字段包括 `kind`、`requestId`、`ids`、`options`、`fingerprintHash`、`completedSessions`、`failedSessions`、`pending`、`resources`、`resumeIds`、`summary`。
-- `resources` 覆盖会话日志、投影检查点、文件、附件、溢出目录、会话目录；记录路径、字节、身份、状态和错误。
-- 会话清理和目录清理都写 journal；目录任务用 `kind: "folders"` 和 `folders` 数组。
-- 历史裁剪只回收 `completed` 任务，未完成（`running` / `interrupted` / `partial`）不参与 20 条上限。
-- `journal` API 支持 `taskId`、`requestId` 查询；Client 请求超时后用 `requestId` 找回原任务。
-
-## 恢复入口
-
-- `resumeIds` 是恢复范围的权威来源，Client 不再用 `completedSessions` 过滤它。
-- 恢复预览带 `options.recoveryMode: true`。Host 允许已取消归档但仍留有失败资源的会话进入恢复模式。
-- 恢复模式校验：会话 ID 安全、非运行中、任务确有失败资源、日志已缺失；日志重新出现时返回 `not-archived`，保护新日志。
-- 恢复模式不删除日志、不重复 unarchive/detach；只重试失败资源（文件、附件、溢出目录、检查点）。
-- 文件恢复候选默认不勾选；身份变化显示 `recovery-changed`，要求重新确认。
-- 附件在预览中记录所有所选会话的 `sessionIds`，journal 资源继承这一归属；剩余会话的共享引用仍单独检查。
-- 检查点删除区分 `missing`、`removed`、`changed`、`failed`；失败进入 errors、资源和 `resumeIds`。重试同步 storageDomain 与文件。
-
-## Pending 收尾
-
-- 已加载会话删除文件后写入 `session-cleaner-pending.json`，下次启动 detach/unarchive/unpin。
-- 收尾前检查日志：日志重新出现则取消 detach/unarchive，移除 pending 并写 `session-cleaner-pending-conflicts.json`；日志不可读则保留 pending；确认缺失才收尾。
-
-## 已完成里程碑
-
-### 1.9.0（第 12 节）
-
-- 跨进程清理锁：创建窗口、身份接管、启动恢复互斥。
-- 索引并发：合并提交、共享 `.index.lock`、外部新增/更新/删除保留。
-- pending 日志重现识别。
-- journal v2、资源记录、目录 journal、任务历史与查询。
-- 日志错误分类：`ENOENT` 才是 missing，`EACCES`/`EPERM`/I/O 是失败。
-
-### 1.10.0（第 13 节补充）
-
-- 活跃索引锁不再按 15 秒年龄接管，两侧插件统一为“PID 存活即保持”。
-- 文件/附件/检查点失败后的恢复入口打通：`recoveryMode`、动态归档夹具、`resumeIds` 不过滤。
-- 附件记录所选会话归属，支持独占附件和多会话共享附件。
-- 检查点失败进入逐项资源、任务状态和恢复计划。
-- 历史裁剪保留未完成任务；目录任务和会话任务一致。
+- `list`：返回已归档会话列表（不含 `pending` 中项）、`pendingIds` 与总字节数。
+- `prepare`：输入 `{ ids }`，拦截已 `pending` / 未归档 / 运行中会话，返回待删会话/附件/溢出目录摘要、统计与单次 `confirmToken`。
+- `delete`：输入 `{ ids, confirmToken, confirmed: true }`，返回简洁清理报告。
 
 ## 验证基线
 
 ```text
-清理插件：npm test -> 57 项通过，0 失败，0 跳过
-session-archive：npm test -> 冒烟通过（1.2.1）
-node --check index.js / client.js
-npm pack --dry-run -> 9 个文件
-git diff --check
+npm test -> 23 项通过（1 个测试组 + 22 个子用例），0 失败，0 跳过
+node --check index.js / client.js / test/cleanup.test.mjs -> 通过
+npm pack --dry-run -> 13 个文件（dsh-session-cleaner-thao712@2.0.0）
+git diff --check -> 通过
 ```
-
-关键回归名称：
-
-- `an incomplete lock file blocks deletion instead of being stolen`
-- `a live index lock is not taken over after 15 seconds`
-- `a failed file deletion is recorded for targeted recovery`
-- `a checkpoint failure is recorded and recoverable after unarchive`
-- `an attachment failure keeps its selected Session and is recoverable`
-- `one attachment records every selected owner`
-- `an unfinished task survives journal history pruning`
-- `folder cleanup writes a queryable task record`
-
-## 仍需真实环境验证
-
-- 真实 Host 的启动恢复、已加载会话、后台写入、正常退出、插件重载和 pending 收尾。
-- 两个真实进程交错读写索引；目前有共享锁协议和单进程注入测试。
-- 逐阶段故障矩阵：目录、检查点、日志、附件、工作区文件、记账分别中断。
-- `ENOENT`、`EACCES`、`EPERM`、一般 I/O 的逐项断言；当前主要覆盖 `ENOENT`/`EACCES`。
-- 性能基准：冷启动、重复预览、文件系统访问次数、峰值内存、100-200 会话缓存命中。
-- 真实页面：恢复按钮完整流程、键盘焦点、执行状态播报、窄屏和大列表。
-- 兼容性：最低 Harness 版本、历史/压缩日志格式、后端 location 信息、Windows/POSIX 删除语义。
 
 ## 操作注意
 
-- profile 中 `node_modules/dsh-session-cleaner-thao712` 是指向 `D:\deepseek-chat-delete` 的 Junction；改动后必须完全重启 Harness 才加载新的 Host/Client bundle。
-- 测试夹具的 `archivedSessionIds` 必须是动态 getter，`detachSession` 必须同步从 `sessionIds` 移除；否则恢复测试会掩盖真实的 `not-archived` 行为。
-- 修改 Client 恢复逻辑时，保持 `resumeIds` 优先级，不要把 `completedSessions` 重新用作过滤条件。
-- 修改索引写入时，两侧插件必须同时更新 `.index.lock` 协议，且不能给活跃持有者设置年龄接管。
+- 本地开发仓库为 `D:\deepseek-chat-delete`，profile 中 `node_modules/dsh-session-cleaner-thao712` 为指向它的 Junction；改动后必须完全重启 Harness 才加载新 bundle。
+- 测试夹具的 `archivedSessionIds` 保持动态 getter，`detachSession` 同步更新 `workspace.sessionIds`。
+- v1.x 市场截图已移除（`docs/screenshots/` 与 `screenshots.json` 均不再随包分发）；v2.0.0 的侧边栏快捷删除和「设置 → 会话清理」页面需要在真实 Harness 中重新截取，之后再恢复 `screenshots.json`。

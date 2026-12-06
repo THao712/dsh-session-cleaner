@@ -1,9 +1,20 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { mkdtemp, mkdir, writeFile, readFile, readdir, access, rm, symlink, utimes } from 'node:fs/promises'
+import { createHash } from 'node:crypto'
+import {
+  access,
+  mkdir,
+  mkdtemp,
+  readFile,
+  rm,
+  symlink,
+  utimes,
+  writeFile,
+} from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Readable } from 'node:stream'
+import vm from 'node:vm'
 import { apply } from '../index.js'
 
 let sequence = 0
@@ -12,16 +23,23 @@ function nextId() {
   return `session-00000000-0000-4000-8000-${String(sequence).padStart(12, '0')}`
 }
 
+function spillHashDir(id) {
+  return `session-${createHash('sha256').update(id).digest('hex').slice(0, 12)}`
+}
+
 async function makeHarness(options = {}) {
   const root = await mkdtemp(join(tmpdir(), 'dsh-session-cleaner-test-'))
   const home = join(root, 'dsh-home')
   await mkdir(home, { recursive: true })
   process.env.DSH_HOME = home
-  process.env.DSH_PROFILE_DIR = join(root, 'profile')
+
   const workspacePath = options.workspacePath ?? join(root, 'workspace')
+  await mkdir(workspacePath, { recursive: true })
+
   const id = options.id ?? nextId()
-  const snapshots = options.snapshots ?? [{ header: { id, cwd: workspacePath, createdAt: Date.now() - 600000 }, revision: 'r1' }]
-  const selected = snapshots.find((snapshot) => snapshot.header.id === id)
+  const snapshots = options.snapshots ?? [
+    { header: { id, cwd: workspacePath, createdAt: Date.now() - 600000 }, revision: 'r1', sizeBytes: 128, eventCount: 4 },
+  ]
   const events = options.events ?? []
   const eventsById = new Map(options.eventsById ?? [[id, events]])
   if (!eventsById.has(id)) eventsById.set(id, events)
@@ -34,14 +52,25 @@ async function makeHarness(options = {}) {
     const directory = join(home, 'sessions', '--test--', sessionId)
     if (!skipSessionDirs.has(sessionId)) {
       await mkdir(directory, { recursive: true })
-      await writeFile(join(directory, 'session.v4.jsonl.zstd'), 'test')
+      await writeFile(join(directory, 'session.v4.jsonl.zstd'), 'session-log-payload')
     }
     sessionDirs.set(sessionId, directory)
   }
   const sessionDir = sessionDirs.get(id)
+
   if (options.projection === true) {
-    await mkdir(join(home, 'storages', 'session_projcache', 'sessions'), { recursive: true })
-    await writeFile(join(home, 'storages', 'session_projcache', 'sessions', `${id}.json`), '{}')
+    const projDir = join(home, 'storages', 'session_projcache', 'sessions')
+    await mkdir(projDir, { recursive: true })
+    await writeFile(join(projDir, `${id}.json`), '{"checkpoint":1}')
+    if (options.projectionBackup === true) {
+      await writeFile(join(projDir, `${id}.json.bak.1`), '{"checkpoint":0}')
+    }
+  }
+
+  let spillRoot
+  if (options.spillRoot === true) {
+    spillRoot = join(root, 'spill-root')
+    await mkdir(spillRoot, { recursive: true })
   }
 
   const workspace = {
@@ -50,35 +79,36 @@ async function makeHarness(options = {}) {
     path: workspacePath,
     sessionIds: [...sessionIds],
     detached: [],
-    attached: [],
     async detachSession(sessionId) {
       if (options.detachError === true) throw new Error('simulated detach failure')
       this.detached.push(sessionId)
-      this.sessionIds = this.sessionIds.filter((id) => id !== sessionId)
+      this.sessionIds = this.sessionIds.filter((entry) => entry !== sessionId)
     },
-    async attachSession(sessionId) { this.attached.push(sessionId) },
   }
   const archived = new Set(options.archivedIds ?? [id])
+  const unpinned = []
+  let searchReconciled = 0
+
   if (Array.isArray(options.pendingIds) && options.pendingIds.length > 0) {
     await writeFile(join(home, 'session-cleaner-pending.json'), JSON.stringify(options.pendingIds))
   }
-  if (options.journal !== undefined) {
-    await writeFile(join(home, 'session-cleaner-journal.json'), JSON.stringify(options.journal))
-  }
-  if (options.lock !== undefined) {
-    await writeFile(join(home, 'session-cleaner.lock'), typeof options.lock === 'string'
-      ? options.lock
-      : JSON.stringify(options.lock))
-  }
+
   let route
   const ctx = {
     effect(fn) { return fn() },
+    get(serviceName) {
+      if (serviceName === 'spillStore' && spillRoot !== undefined) return { root: spillRoot }
+      return undefined
+    },
     webServer: { register(value) { route = value; return () => {} } },
-    connection: { requestRejection() { return undefined } },
+    connection: {
+      requestRejection(req) {
+        return typeof options.requestRejection === 'function' ? options.requestRejection(req) : undefined
+      },
+    },
     sessionPersistence: {
       root: join(home, 'sessions'),
       async list() { return snapshots },
-      async stat(sessionId) { return snapshots.find((snapshot) => snapshot.header.id === sessionId) },
       async open(sessionId) {
         if (openErrorIds.has(sessionId)) throw new Error('simulated unreadable log')
         return {
@@ -91,15 +121,23 @@ async function makeHarness(options = {}) {
       },
     },
     sessionQuery: {
-      async readTitleSnapshots() { return [] },
-      async searchSessions() { return { items: [] } },
+      async readTitleSnapshots(ids) {
+        return ids.map((sessionId) => ({
+          status: 'fulfilled',
+          sessionId,
+          value: { title: { title: `Chat ${sessionId.slice(-4)}` } },
+        }))
+      },
+      async searchSessions() {
+        searchReconciled += 1
+        return { items: [] }
+      },
     },
     workspaceRegistry: {
       get archivedSessionIds() { return [...archived] },
       list() { return [workspace] },
-      async unpinSession() {},
+      async unpinSession(sessionId) { unpinned.push(sessionId) },
       async unarchiveSession(sessionId) { archived.delete(sessionId) },
-      async archiveSession(sessionId) { archived.add(sessionId) },
     },
     sessions: { get(sessionId) { return liveById.get(sessionId) } },
     agents: {
@@ -116,19 +154,24 @@ async function makeHarness(options = {}) {
   apply(ctx)
   assert.equal(route.path, '/dsh-session-cleaner/api')
 
-  async function call(op, payload) {
-    const body = JSON.stringify({ op, ...payload })
+  async function rawCall({ method = 'POST', contentType = 'application/json', body = '{}', headers = {} } = {}) {
     const req = Readable.from([Buffer.from(body)])
-    req.method = 'POST'
-    req.headers = { 'content-type': 'application/json' }
-    let result
+    req.method = method
+    req.headers = contentType === null ? { ...headers } : { 'content-type': contentType, ...headers }
+    let result = ''
     const res = {
+      statusCode: 200,
       headersSent: false,
       setHeader() {},
-      end(value) { result = value; this.headersSent = true },
+      end(value) { result = value ?? ''; this.headersSent = true },
     }
     await route.handler(req, res)
-    return JSON.parse(result)
+    return { statusCode: res.statusCode, text: result, json: result ? JSON.parse(result) : null }
+  }
+
+  async function call(op, payload = {}) {
+    const response = await rawCall({ body: JSON.stringify({ op, ...payload }) })
+    return response.json
   }
 
   return {
@@ -136,13 +179,16 @@ async function makeHarness(options = {}) {
     home,
     workspacePath,
     workspace,
+    spillRoot,
     id,
-    selected,
     snapshots,
     sessionDir,
     sessionDirs,
     archived,
+    unpinned,
+    get searchReconciled() { return searchReconciled },
     call,
+    rawCall,
     async cleanup() { await rm(root, { recursive: true, force: true }) },
   }
 }
@@ -167,44 +213,328 @@ function fsErrorFor(operation, match, code) {
   }
 }
 
-test('session cleaner safety regressions', async (t) => {
-  await t.test('preview token is required and single-use', async () => {
-    const harness = await makeHarness({ events: [] })
+function attachmentEvent(attachmentId, type = 'image', name = 'item.bin', bytes = 12) {
+  return {
+    type: 'user/message',
+    seq: 0,
+    time: Date.now(),
+    data: {
+      role: 'user',
+      source: { kind: 'user' },
+      content: [{ type, attachment: { attachmentId, mediaType: 'application/octet-stream', bytes, name } }],
+    },
+  }
+}
+
+test('session cleaner v2 regressions', async (t) => {
+  await t.test('confirm token is required, single-use, and safe under concurrent requests', async () => {
+    const harness = await makeHarness()
     try {
-      const options = { attachments: false, workspaceFiles: false, scanCreated: false, spills: false, conversationFolder: false, imageCache: false }
-      const preview = await harness.call('preview', { ids: [harness.id], options })
-      assert.equal(preview.ok, true)
-      assert.equal(typeof preview.value.previewToken, 'string')
-      const missing = await harness.call('delete', { ids: [harness.id], options, confirmed: true, files: [], attachments: [] })
+      const missing = await harness.call('delete', { ids: [harness.id], confirmed: true })
       assert.equal(missing.ok, false)
-      assert.equal(missing.error.code, 'preview-required')
-      const deleted = await harness.call('delete', {
-        ids: [harness.id],
-        options,
-        previewToken: preview.value.previewToken,
-        confirmed: true,
-        files: [],
-        attachments: [],
-      })
-      assert.equal(deleted.ok, true)
-      assert.equal(deleted.value.sessions.removed, 1)
+      assert.equal(missing.error.code, 'plan-required')
+
+      const prepared = await harness.call('prepare', { ids: [harness.id] })
+      assert.equal(prepared.ok, true)
+      assert.equal(typeof prepared.value.confirmToken, 'string')
+
+      const payload = { ids: [harness.id], confirmToken: prepared.value.confirmToken, confirmed: true }
+      const [first, second] = await Promise.all([
+        harness.call('delete', payload),
+        harness.call('delete', payload),
+      ])
+      assert.equal([first, second].filter((result) => result.ok).length, 1)
+      const rejected = [first, second].find((result) => !result.ok)
+      assert.ok(['plan-in-use', 'plan-consumed'].includes(rejected.error.code))
+
       await assert.rejects(access(harness.sessionDir), /ENOENT/)
-      const reused = await harness.call('delete', {
-        ids: [harness.id],
-        options,
-        previewToken: preview.value.previewToken,
-        confirmed: true,
-        files: [],
-        attachments: [],
-      })
+      const reused = await harness.call('delete', payload)
       assert.equal(reused.ok, false)
-      assert.equal(reused.error.code, 'preview-consumed')
+      assert.equal(reused.error.code, 'plan-consumed')
     } finally {
       await harness.cleanup()
     }
   })
 
-  await t.test('idle open Sessions delete files and defer bookkeeping', async () => {
+  await t.test('workspace deliverables (code, PDFs, docs, conversation folders) are never deleted', async () => {
+    const digest = '1'.repeat(64)
+    const attachmentId = `sha256:${digest}`
+    const harness = await makeHarness({
+      projection: true,
+      spillRoot: true,
+    })
+    const codeFile = join(harness.workspacePath, 'src', 'app.py')
+    const pdfFile = join(harness.workspacePath, 'report.pdf')
+    const convDir = join(harness.workspacePath, 'conversations', '2026-demo')
+    const workFile = join(convDir, 'work', 'draft.py')
+    const outPdf = join(convDir, 'out', 'final.pdf')
+    const indexPath = join(harness.workspacePath, 'conversations', 'index.json')
+    await mkdir(join(harness.workspacePath, 'src'), { recursive: true })
+    await mkdir(join(convDir, 'work'), { recursive: true })
+    await mkdir(join(convDir, 'out'), { recursive: true })
+    await writeFile(codeFile, 'print("deliverable")\n')
+    await writeFile(pdfFile, '%PDF-1.7 deliverable')
+    await writeFile(workFile, '# intermediate')
+    await writeFile(outPdf, '%PDF-1.7 final')
+    await writeFile(indexPath, JSON.stringify({ [harness.id]: { folder: '2026-demo' } }))
+
+    const events = [
+      { type: 'working-directory/change', seq: 0, time: Date.now(), data: { cwd: convDir } },
+      { type: 'tool/call', seq: 1, time: Date.now(), data: { name: 'write', arguments: JSON.stringify({ file_path: codeFile }) } },
+      { type: 'tool/call', seq: 2, time: Date.now(), data: { name: 'edit', arguments: JSON.stringify({ file_path: workFile }) } },
+      { type: 'tool/call', seq: 3, time: Date.now(), data: { name: 'present', arguments: JSON.stringify({ files: [{ path: pdfFile }, { path: outPdf }] }) } },
+      attachmentEvent(attachmentId, 'image', 'screenshot.png', 16),
+    ]
+    const harnessWithEvents = await makeHarness({
+      id: harness.id,
+      workspacePath: harness.workspacePath,
+      events,
+      projection: true,
+      spillRoot: true,
+    })
+    try {
+      const objectPath = join(harnessWithEvents.home, 'attachments', 'v1', 'objects', '11', digest)
+      await mkdir(join(harnessWithEvents.home, 'attachments', 'v1', 'objects', '11'), { recursive: true })
+      await writeFile(objectPath, 'image-bytes')
+
+      const spillDir = join(harnessWithEvents.spillRoot, spillHashDir(harnessWithEvents.id))
+      await mkdir(spillDir, { recursive: true })
+      await writeFile(join(spillDir, 'output.txt'), 'large tool output')
+
+      const prepared = await harnessWithEvents.call('prepare', { ids: [harnessWithEvents.id] })
+      assert.equal(prepared.ok, true)
+      const deleted = await harnessWithEvents.call('delete', {
+        ids: [harnessWithEvents.id],
+        confirmToken: prepared.value.confirmToken,
+        confirmed: true,
+      })
+      assert.equal(deleted.ok, true)
+      assert.equal(deleted.value.sessions.removed, 1)
+      assert.equal(deleted.value.logs.removed, 1)
+      assert.equal(deleted.value.projection.removed, 1)
+      assert.equal(deleted.value.attachments.removed, 1)
+      assert.equal(deleted.value.spills.removed, 1)
+
+      // All conversation-internal data is thoroughly gone
+      await assert.rejects(access(harnessWithEvents.sessionDir), /ENOENT/)
+      await assert.rejects(access(join(harnessWithEvents.home, 'storages', 'session_projcache', 'sessions', `${harnessWithEvents.id}.json`)), /ENOENT/)
+      await assert.rejects(access(objectPath), /ENOENT/)
+      await assert.rejects(access(spillDir), /ENOENT/)
+      assert.equal(harnessWithEvents.archived.has(harnessWithEvents.id), false)
+      assert.deepEqual(harnessWithEvents.workspace.detached, [harnessWithEvents.id])
+
+      // Every workspace deliverable and conversation folder remains 100% untouched
+      assert.equal(await readFile(codeFile, 'utf8'), 'print("deliverable")\n')
+      assert.equal(await readFile(pdfFile, 'utf8'), '%PDF-1.7 deliverable')
+      assert.equal(await readFile(workFile, 'utf8'), '# intermediate')
+      assert.equal(await readFile(outPdf, 'utf8'), '%PDF-1.7 final')
+      const indexAfter = JSON.parse(await readFile(indexPath, 'utf8'))
+      assert.deepEqual(indexAfter[harness.id], { folder: '2026-demo' })
+    } finally {
+      await harnessWithEvents.cleanup()
+      await harness.cleanup()
+    }
+  })
+
+  await t.test('thoroughly removes checkpoint backups, file/image attachment objects, spills, and triggers search reconciliation', async () => {
+    const digest = 'a'.repeat(64)
+    const attachmentId = `sha256:${digest}`
+    const harness = await makeHarness({
+      projection: true,
+      projectionBackup: true,
+      spillRoot: true,
+      storageTable: { async delete() { return false } },
+      events: [attachmentEvent(attachmentId, 'file', 'upload.pdf', 32)],
+    })
+    try {
+      const imgObj = join(harness.home, 'attachments', 'v1', 'objects', 'aa', digest)
+      const fileObj = join(harness.home, 'attachments', 'v1', 'file-objects', 'aa', digest)
+      const fileRef = join(harness.home, 'attachments', 'v1', 'files', 'aa', digest)
+      await mkdir(join(harness.home, 'attachments', 'v1', 'objects', 'aa'), { recursive: true })
+      await mkdir(join(harness.home, 'attachments', 'v1', 'file-objects', 'aa'), { recursive: true })
+      await mkdir(fileRef, { recursive: true })
+      await writeFile(imgObj, 'img')
+      await writeFile(fileObj, 'bin')
+      await writeFile(join(fileRef, 'upload.pdf'), 'ref')
+
+      const spillDir = join(harness.spillRoot, spillHashDir(harness.id))
+      await mkdir(spillDir, { recursive: true })
+      await writeFile(join(spillDir, 'chunk.log'), 'spill-data')
+
+      const prepared = await harness.call('prepare', { ids: [harness.id] })
+      assert.equal(prepared.ok, true)
+      assert.equal(prepared.value.attachments.length, 1)
+      assert.equal(prepared.value.attachments[0].deletable, true)
+      assert.equal(prepared.value.spills.length, 1)
+
+      const deleted = await harness.call('delete', {
+        ids: [harness.id],
+        confirmToken: prepared.value.confirmToken,
+        confirmed: true,
+      })
+      assert.equal(deleted.ok, true)
+      assert.equal(deleted.value.logs.removed, 1)
+      assert.equal(deleted.value.projection.removed, 1)
+      assert.equal(deleted.value.attachments.removed, 1)
+      assert.equal(deleted.value.spills.removed, 1)
+      assert.deepEqual(harness.unpinned, [harness.id])
+
+      await assert.rejects(access(join(harness.home, 'storages', 'session_projcache', 'sessions', `${harness.id}.json`)), /ENOENT/)
+      await assert.rejects(access(join(harness.home, 'storages', 'session_projcache', 'sessions', `${harness.id}.json.bak.1`)), /ENOENT/)
+      await assert.rejects(access(imgObj), /ENOENT/)
+      await assert.rejects(access(fileObj), /ENOENT/)
+      await assert.rejects(access(fileRef), /ENOENT/)
+      await assert.rejects(access(spillDir), /ENOENT/)
+
+      await new Promise((resolve) => setTimeout(resolve, 20))
+      assert.equal(harness.searchReconciled, 1)
+    } finally {
+      await harness.cleanup()
+    }
+  })
+
+  await t.test('shared attachments referenced by persisted or live remaining Sessions are kept', async () => {
+    const id = nextId()
+    const persistedId = nextId()
+    const liveId = nextId()
+    const sharedPersistedDigest = '2'.repeat(64)
+    const sharedLiveDigest = '3'.repeat(64)
+    const exclusiveDigest = '4'.repeat(64)
+    const sharedPersistedId = `sha256:${sharedPersistedDigest}`
+    const sharedLiveId = `sha256:${sharedLiveDigest}`
+    const exclusiveId = `sha256:${exclusiveDigest}`
+
+    const harness = await makeHarness({
+      id,
+      sessionIds: [id, persistedId, liveId],
+      archivedIds: [id],
+      snapshots: [
+        { header: { id, cwd: tmpdir(), createdAt: Date.now() - 600000 }, revision: 'r1' },
+        { header: { id: persistedId, cwd: tmpdir(), createdAt: Date.now() - 700000 }, revision: 'r2' },
+        { header: { id: liveId, cwd: tmpdir(), createdAt: Date.now() - 800000 }, revision: 'r3' },
+      ],
+      eventsById: new Map([
+        [id, [
+          attachmentEvent(sharedPersistedId),
+          attachmentEvent(sharedLiveId),
+          attachmentEvent(exclusiveId),
+        ]],
+        [persistedId, [attachmentEvent(sharedPersistedId)]],
+        [liveId, []],
+      ]),
+      live: [[liveId, { snapshotEvents() { return [attachmentEvent(sharedLiveId)] } }]],
+    })
+    try {
+      const makeObj = async (digest) => {
+        const dir = join(harness.home, 'attachments', 'v1', 'objects', digest.slice(0, 2))
+        await mkdir(dir, { recursive: true })
+        const file = join(dir, digest)
+        await writeFile(file, 'blob')
+        return file
+      }
+      const persistedObj = await makeObj(sharedPersistedDigest)
+      const liveObj = await makeObj(sharedLiveDigest)
+      const exclusiveObj = await makeObj(exclusiveDigest)
+
+      const prepared = await harness.call('prepare', { ids: [id] })
+      assert.equal(prepared.ok, true)
+      const byId = new Map(prepared.value.attachments.map((item) => [item.id, item]))
+      assert.equal(byId.get(sharedPersistedId).deletable, false)
+      assert.equal(byId.get(sharedPersistedId).reasonCode, 'shared')
+      assert.equal(byId.get(sharedLiveId).deletable, false)
+      assert.equal(byId.get(sharedLiveId).reasonCode, 'shared')
+      assert.equal(byId.get(exclusiveId).deletable, true)
+
+      const deleted = await harness.call('delete', {
+        ids: [id],
+        confirmToken: prepared.value.confirmToken,
+        confirmed: true,
+      })
+      assert.equal(deleted.ok, true)
+      assert.equal(deleted.value.attachments.removed, 1)
+      assert.equal(deleted.value.attachments.skipped, 2)
+
+      await access(persistedObj)
+      await access(liveObj)
+      await assert.rejects(access(exclusiveObj), /ENOENT/)
+    } finally {
+      await harness.cleanup()
+    }
+  })
+
+  await t.test('unreadable remaining Session keeps attachments conservatively', async () => {
+    const id = nextId()
+    const remainingId = nextId()
+    const digest = '5'.repeat(64)
+    const attachmentId = `sha256:${digest}`
+    const harness = await makeHarness({
+      id,
+      sessionIds: [id, remainingId],
+      archivedIds: [id],
+      snapshots: [
+        { header: { id, cwd: tmpdir(), createdAt: Date.now() - 600000 }, revision: 'r1' },
+        { header: { id: remainingId, cwd: tmpdir(), createdAt: Date.now() - 900000 }, revision: 'r2' },
+      ],
+      eventsById: new Map([[id, [attachmentEvent(attachmentId)]], [remainingId, []]]),
+      openErrorIds: [remainingId],
+    })
+    try {
+      const obj = join(harness.home, 'attachments', 'v1', 'objects', '55', digest)
+      await mkdir(join(harness.home, 'attachments', 'v1', 'objects', '55'), { recursive: true })
+      await writeFile(obj, 'blob')
+
+      const prepared = await harness.call('prepare', { ids: [id] })
+      assert.equal(prepared.ok, true)
+      assert.equal(prepared.value.attachments[0].deletable, false)
+      assert.equal(prepared.value.attachments[0].reasonCode, 'unreadable-remaining')
+
+      const deleted = await harness.call('delete', {
+        ids: [id],
+        confirmToken: prepared.value.confirmToken,
+        confirmed: true,
+      })
+      assert.equal(deleted.ok, true)
+      assert.equal(deleted.value.attachments.removed, 0)
+      assert.equal(deleted.value.attachments.skipped, 1)
+      await access(obj)
+    } finally {
+      await harness.cleanup()
+    }
+  })
+
+  await t.test('running Agent, non-archived Session, and unsafe Session id are rejected', async () => {
+    const runningId = nextId()
+    const runningHarness = await makeHarness({
+      id: runningId,
+      agentStatus: 'running',
+      live: [[runningId, { snapshotEvents() { return [] } }]],
+    })
+    try {
+      const list = await runningHarness.call('list')
+      assert.equal(list.value.sessions[0].live, true)
+
+      const prepared = await runningHarness.call('prepare', { ids: [runningId] })
+      assert.equal(prepared.ok, false)
+      assert.equal(prepared.error.code, 'session-live')
+
+      const unsafe = await runningHarness.call('prepare', { ids: ['../escape'] })
+      assert.equal(unsafe.ok, false)
+      assert.equal(unsafe.error.code, 'unsafe-session-id')
+    } finally {
+      await runningHarness.cleanup()
+    }
+
+    const unarchivedHarness = await makeHarness({ archivedIds: [] })
+    try {
+      const prepared = await unarchivedHarness.call('prepare', { ids: [unarchivedHarness.id] })
+      assert.equal(prepared.ok, false)
+      assert.equal(prepared.error.code, 'not-archived')
+    } finally {
+      await unarchivedHarness.cleanup()
+    }
+  })
+
+  await t.test('idle open Session deletes files immediately and defers bookkeeping', async () => {
     const id = nextId()
     const harness = await makeHarness({
       id,
@@ -212,52 +542,41 @@ test('session cleaner safety regressions', async (t) => {
       live: [[id, { snapshotEvents() { return [] } }]],
     })
     try {
-      const list = await harness.call('list', {})
-      assert.equal(list.ok, true)
+      const list = await harness.call('list')
       assert.equal(list.value.sessions[0].live, false)
       assert.equal(list.value.sessions[0].open, true)
-      const options = { attachments: false, workspaceFiles: false, scanCreated: false, spills: false, conversationFolder: false, imageCache: false }
-      const preview = await harness.call('preview', { ids: [id], options })
-      assert.equal(preview.ok, true)
-      assert.equal(preview.value.sessions[0].open, true)
+
+      const prepared = await harness.call('prepare', { ids: [id] })
+      assert.equal(prepared.ok, true)
+      assert.equal(prepared.value.sessions[0].open, true)
+
       const deleted = await harness.call('delete', {
-        ids: [id], options, previewToken: preview.value.previewToken,
-        confirmed: true, files: [], attachments: [],
+        ids: [id],
+        confirmToken: prepared.value.confirmToken,
+        confirmed: true,
       })
       assert.equal(deleted.ok, true)
-      assert.equal(deleted.value.pending.includes(id), true)
+      assert.deepEqual(deleted.value.pending, [id])
       assert.equal(harness.archived.has(id), true)
       assert.deepEqual(harness.workspace.detached, [])
       await assert.rejects(access(harness.sessionDir), /ENOENT/)
+
       const pending = JSON.parse(await readFile(join(harness.home, 'session-cleaner-pending.json'), 'utf8'))
       assert.deepEqual(pending, [id])
-      const after = await harness.call('list', {})
+
+      const after = await harness.call('list')
       assert.equal(after.value.sessions.some((session) => session.id === id), false)
+      assert.deepEqual(after.value.pendingIds, [id])
+
+      const repeatPrepare = await harness.call('prepare', { ids: [id] })
+      assert.equal(repeatPrepare.ok, false)
+      assert.equal(repeatPrepare.error.code, 'already-pending')
     } finally {
       await harness.cleanup()
     }
   })
 
-  await t.test('pending bookkeeping is cancelled when the log exists again', async () => {
-    const id = nextId()
-    const harness = await makeHarness({ id, pendingIds: [id] })
-    try {
-      await new Promise((resolve) => setTimeout(resolve, 150))
-      assert.equal(harness.archived.has(id), true)
-      assert.deepEqual(harness.workspace.detached, [])
-      await access(harness.sessionDir)
-      await assert.rejects(access(join(harness.home, 'session-cleaner-pending.json')), /ENOENT/)
-      const conflicts = JSON.parse(await readFile(join(harness.home, 'session-cleaner-pending-conflicts.json'), 'utf8'))
-      assert.equal(conflicts.some((entry) => entry.id === id), true)
-      assert.match(conflicts.find((entry) => entry.id === id).reason, /log exists again/)
-      const journal = await harness.call('journal', {})
-      assert.equal(journal.value.conflicts.some((entry) => entry.id === id), true)
-    } finally {
-      await harness.cleanup()
-    }
-  })
-
-  await t.test('pending bookkeeping finalizes when the log is gone', async () => {
+  await t.test('pending bookkeeping finalizes on startup when log is gone', async () => {
     const id = nextId()
     const harness = await makeHarness({ id, pendingIds: [id], skipSessionDirs: [id] })
     try {
@@ -270,917 +589,15 @@ test('session cleaner safety regressions', async (t) => {
     }
   })
 
-  await t.test('a running Agent still blocks preview and deletion', async () => {
+  await t.test('pending bookkeeping is cancelled on startup when log exists again', async () => {
     const id = nextId()
-    const harness = await makeHarness({
-      id,
-      agentStatus: 'running',
-      live: [[id, { snapshotEvents() { return [] } }]],
-    })
+    const harness = await makeHarness({ id, pendingIds: [id] })
     try {
-      const list = await harness.call('list', {})
-      assert.equal(list.value.sessions[0].live, true)
-      const options = { attachments: false, workspaceFiles: false, scanCreated: false, spills: false, conversationFolder: false, imageCache: false }
-      const preview = await harness.call('preview', { ids: [id], options })
-      assert.equal(preview.ok, false)
-      assert.equal(preview.error.code, 'session-live')
-    } finally {
-      await harness.cleanup()
-    }
-  })
-
-  await t.test('outside-workspace files are not deletable', async () => {
-    const outside = join(tmpdir(), `dsh-outside-${Date.now()}-${sequence}.txt`)
-    await writeFile(outside, 'outside')
-    const harness = await makeHarness({
-      events: [{
-        type: 'tool/call', seq: 0, time: Date.now(),
-        data: { turn: 1, step: 1, callId: 'c1', name: 'write', arguments: JSON.stringify({ file_path: outside }) },
-      }],
-    })
-    try {
-      const options = { attachments: false, workspaceFiles: true, scanCreated: false, spills: false, conversationFolder: false, imageCache: false }
-      const preview = await harness.call('preview', { ids: [harness.id], options })
-      assert.equal(preview.value.files.length, 1)
-      assert.equal(preview.value.files[0].outsideWorkspace, true)
-      assert.equal(preview.value.files[0].deletable, false)
-      const deleted = await harness.call('delete', {
-        ids: [harness.id], options, previewToken: preview.value.previewToken,
-        confirmed: true, files: [outside], attachments: [],
-      })
-      assert.equal(deleted.ok, false)
-      assert.equal(deleted.error.code, 'stale-preview')
-      await access(outside)
-    } finally {
-      await harness.cleanup()
-      await rm(outside, { force: true })
-    }
-  })
-
-  await t.test('a safe workspace file remains deletable', async () => {
-    const workspacePath = join(tmpdir(), `dsh-safe-ws-${Date.now()}-${sequence}`)
-    await mkdir(workspacePath, { recursive: true })
-    const file = join(workspacePath, 'safe.txt')
-    await writeFile(file, 'safe')
-    const harness = await makeHarness({
-      workspacePath,
-      events: [{
-        type: 'tool/call', seq: 0, time: Date.now(),
-        data: { turn: 1, step: 1, callId: 'c1', name: 'write', arguments: JSON.stringify({ file_path: file }) },
-      }],
-    })
-    try {
-      const options = { attachments: false, workspaceFiles: true, scanCreated: false, spills: false, conversationFolder: false, imageCache: false }
-      const preview = await harness.call('preview', { ids: [harness.id], options })
-      assert.equal(preview.value.files.length, 1)
-      assert.equal(preview.value.files[0].deletable, true)
-      assert.equal(preview.value.files[0].selectedByDefault, true)
-      const deleted = await harness.call('delete', {
-        ids: [harness.id], options, previewToken: preview.value.previewToken,
-        confirmed: true, files: [file], attachments: [],
-      })
-      assert.equal(deleted.ok, true)
-      assert.equal(deleted.value.files.removed, 1)
-      await assert.rejects(access(file), /ENOENT/)
-    } finally {
-      await harness.cleanup()
-    }
-  })
-
-  await t.test('unreadable remaining Session blocks shared files', async () => {
-    const shared = join(tmpdir(), `dsh-shared-${Date.now()}-${sequence}.txt`)
-    await writeFile(shared, 'shared')
-    const id = nextId()
-    const remainingId = nextId()
-    const workspacePath = join(tmpdir(), `dsh-ws-${Date.now()}-${sequence}`)
-    await mkdir(workspacePath, { recursive: true })
-    const event = {
-      type: 'tool/call', seq: 0, time: Date.now(),
-      data: { turn: 1, step: 1, callId: 'c1', name: 'write', arguments: JSON.stringify({ file_path: shared }) },
-    }
-    const harness = await makeHarness({
-      id,
-      workspacePath,
-      eventsById: new Map([[id, [event]], [remainingId, [event]]]),
-      snapshots: [
-        { header: { id, cwd: workspacePath, createdAt: Date.now() - 600000 }, revision: 'r1' },
-        { header: { id: remainingId, cwd: workspacePath, createdAt: Date.now() - 900000 }, revision: 'r2' },
-      ],
-      openErrorIds: [remainingId],
-    })
-    try {
-      const options = { attachments: false, workspaceFiles: true, scanCreated: false, spills: false, conversationFolder: false, imageCache: false }
-      const preview = await harness.call('preview', { ids: [id], options })
-      assert.equal(preview.value.files.length, 1)
-      assert.equal(preview.value.files[0].deletable, false)
-      assert.equal(preview.value.files[0].referencesUnknown, true)
-      assert.match(preview.value.warnings.join('\n'), /could not be read/)
-      const deleted = await harness.call('delete', {
-        ids: [id], options, previewToken: preview.value.previewToken,
-        confirmed: true, files: [shared], attachments: [],
-      })
-      assert.equal(deleted.ok, false)
-      assert.equal(deleted.error.code, 'stale-preview')
-      await access(shared)
-    } finally {
-      await harness.cleanup()
-      await rm(shared, { force: true })
-    }
-  })
-
-  await t.test('symlink or junction ancestor is rejected', async (t) => {
-    const outside = join(tmpdir(), `dsh-link-outside-${Date.now()}-${sequence}`)
-    const workspacePath = join(tmpdir(), `dsh-link-ws-${Date.now()}-${sequence}`)
-    await mkdir(outside, { recursive: true })
-    await mkdir(workspacePath, { recursive: true })
-    const link = join(workspacePath, 'link')
-    try {
-      await symlink(outside, link, process.platform === 'win32' ? 'junction' : 'dir')
-    } catch {
-      t.skip('symlink/junction creation is unavailable')
-      return
-    }
-    const secret = join(outside, 'secret.txt')
-    await writeFile(secret, 'outside')
-    const harness = await makeHarness({
-      workspacePath,
-      events: [{
-        type: 'tool/call', seq: 0, time: Date.now(),
-        data: { turn: 1, step: 1, callId: 'c1', name: 'write', arguments: JSON.stringify({ file_path: join(link, 'secret.txt') }) },
-      }],
-    })
-    try {
-      const options = { attachments: false, workspaceFiles: true, scanCreated: false, spills: false, conversationFolder: false, imageCache: false }
-      const preview = await harness.call('preview', { ids: [harness.id], options })
-      assert.equal(preview.value.files[0].deletable, false)
-      assert.equal(preview.value.files[0].reasonCode, 'symlink-ancestor')
-      const deleted = await harness.call('delete', {
-        ids: [harness.id], options, previewToken: preview.value.previewToken,
-        confirmed: true, files: [join(link, 'secret.txt')], attachments: [],
-      })
-      assert.equal(deleted.ok, false)
-      await access(secret)
-    } finally {
-      await harness.cleanup()
-      await rm(outside, { recursive: true, force: true })
-    }
-  })
-
-  await t.test('a safe attachment object is removed', async () => {
-    const digest = 'a'.repeat(64)
-    const attachmentId = `sha256:${digest}`
-    const harness = await makeHarness({
-      events: [{
-        type: 'user/message', seq: 0, time: Date.now(),
-        data: {
-          role: 'user',
-          source: { kind: 'user' },
-          content: [{
-            type: 'image',
-            attachment: { attachmentId, mediaType: 'image/png', bytes: 3, width: 1, height: 1, name: 'image.png' },
-          }],
-        },
-      }],
-    })
-    const object = join(harness.home, 'attachments', 'v1', 'objects', 'aa', digest)
-    await mkdir(join(harness.home, 'attachments', 'v1', 'objects', 'aa'), { recursive: true })
-    await writeFile(object, 'img')
-    try {
-      const options = { attachments: true, workspaceFiles: false, scanCreated: false, spills: false, conversationFolder: false, imageCache: false }
-      const preview = await harness.call('preview', { ids: [harness.id], options })
-      assert.equal(preview.value.attachments.length, 1)
-      assert.equal(preview.value.attachments[0].deletable, true)
-      const deleted = await harness.call('delete', {
-        ids: [harness.id], options, previewToken: preview.value.previewToken,
-        confirmed: true, files: [], attachments: [attachmentId],
-      })
-      assert.equal(deleted.ok, true)
-      assert.equal(deleted.value.attachments.removed, 1)
-      await assert.rejects(access(object), /ENOENT/)
-    } finally {
-      await harness.cleanup()
-    }
-  })
-
-  await t.test('projection cache is removed when the domain returns false', async () => {
-    const harness = await makeHarness({
-      projection: true,
-      storageTable: { async delete() { return false } },
-    })
-    try {
-      const options = { attachments: false, workspaceFiles: false, scanCreated: false, spills: false, conversationFolder: false, imageCache: false }
-      const preview = await harness.call('preview', { ids: [harness.id], options })
-      const projection = join(harness.home, 'storages', 'session_projcache', 'sessions', `${harness.id}.json`)
-      const deleted = await harness.call('delete', {
-        ids: [harness.id], options, previewToken: preview.value.previewToken,
-        confirmed: true, files: [], attachments: [],
-      })
-      assert.equal(deleted.ok, true)
-      assert.equal(deleted.value.projection.removed, 1)
-      await assert.rejects(access(projection), /ENOENT/)
-    } finally {
-      await harness.cleanup()
-    }
-  })
-
-  await t.test('a conversation folder used by another Session is kept', async () => {
-    const workspacePath = join(tmpdir(), `dsh-folder-ws-${Date.now()}-${sequence}`)
-    await mkdir(workspacePath, { recursive: true })
-    const id = nextId()
-    const remainingId = nextId()
-    const folder = join(workspacePath, 'conversations', 'conversation')
-    await mkdir(join(folder, 'work'), { recursive: true })
-    await writeFile(join(folder, 'session.json'), JSON.stringify({ sessionId: id, workspace: workspacePath, folder: 'conversation' }))
-    await writeFile(join(workspacePath, 'conversations', 'index.json'), JSON.stringify({ [id]: { folder: 'conversation' } }))
-    const cwdEvent = (cwd) => ({ type: 'working-directory/change', seq: 0, time: Date.now(), data: { cwd } })
-    const harness = await makeHarness({
-      id,
-      workspacePath,
-      eventsById: new Map([[id, [cwdEvent(folder)]], [remainingId, [cwdEvent(folder)]]]),
-      snapshots: [
-        { header: { id, cwd: workspacePath, createdAt: Date.now() - 600000 }, revision: 'r1' },
-        { header: { id: remainingId, cwd: workspacePath, createdAt: Date.now() - 900000 }, revision: 'r2' },
-      ],
-    })
-    try {
-      const options = { attachments: false, workspaceFiles: false, scanCreated: false, spills: false, conversationFolder: true, imageCache: false }
-      const preview = await harness.call('preview', { ids: [id], options })
-      assert.equal(preview.value.sessions[0].conversationFolder.deletable, false)
-      assert.equal(preview.value.sessions[0].conversationFolder.sharedWith.length, 1)
-      const deleted = await harness.call('delete', {
-        ids: [id], options, previewToken: preview.value.previewToken,
-        confirmed: true, files: [], attachments: [],
-      })
-      assert.equal(deleted.ok, true)
-      assert.equal(deleted.value.conversation.skipped, 1)
-      await access(folder)
-    } finally {
-      await harness.cleanup()
-    }
-  })
-
-  await t.test('a child Session keeps the parent conversation folder', async () => {
-    const workspacePath = join(tmpdir(), `dsh-child-ws-${Date.now()}-${sequence}`)
-    await mkdir(workspacePath, { recursive: true })
-    const id = nextId()
-    const childId = nextId()
-    const folder = join(workspacePath, 'conversations', 'conversation')
-    await mkdir(join(folder, 'work'), { recursive: true })
-    await writeFile(join(folder, 'session.json'), JSON.stringify({ sessionId: id, workspace: workspacePath, folder: 'conversation' }))
-    await writeFile(join(workspacePath, 'conversations', 'index.json'), JSON.stringify({ [id]: { folder: 'conversation' } }))
-    const harness = await makeHarness({
-      id,
-      workspacePath,
-      events: [{ type: 'working-directory/change', seq: 0, time: Date.now(), data: { cwd: folder } }],
-      snapshots: [
-        { header: { id, cwd: workspacePath, createdAt: Date.now() - 600000 }, revision: 'r1' },
-        { header: { id: childId, cwd: workspacePath, createdAt: Date.now() - 900000, parentSession: id, delegationDepth: 1 }, revision: 'r2' },
-      ],
-    })
-    try {
-      const options = { attachments: false, workspaceFiles: false, scanCreated: false, spills: false, conversationFolder: true, imageCache: false }
-      const preview = await harness.call('preview', { ids: [id], options })
-      assert.equal(preview.value.sessions[0].conversationFolder.deletable, false)
-      assert.equal(preview.value.sessions[0].conversationFolder.sharedWith.includes(childId), true)
-      const deleted = await harness.call('delete', {
-        ids: [id], options, previewToken: preview.value.previewToken,
-        confirmed: true, files: [], attachments: [],
-      })
-      assert.equal(deleted.ok, true)
-      assert.equal(deleted.value.conversation.skipped, 1)
-      await access(folder)
-    } finally {
-      await harness.cleanup()
-    }
-  })
-
-  await t.test('unexpected conversation-folder entries block whole-folder deletion', async () => {
-    const workspacePath = join(tmpdir(), `dsh-unknown-ws-${Date.now()}-${sequence}`)
-    await mkdir(workspacePath, { recursive: true })
-    const id = nextId()
-    const folder = join(workspacePath, 'conversations', 'conversation')
-    await mkdir(join(folder, 'work'), { recursive: true })
-    await writeFile(join(folder, 'notes.md'), 'user notes')
-    await writeFile(join(folder, 'session.json'), JSON.stringify({ sessionId: id, workspace: workspacePath, folder: 'conversation' }))
-    await writeFile(join(workspacePath, 'conversations', 'index.json'), JSON.stringify({ [id]: { folder: 'conversation' } }))
-    const harness = await makeHarness({
-      id,
-      workspacePath,
-      events: [{ type: 'working-directory/change', seq: 0, time: Date.now(), data: { cwd: folder } }],
-    })
-    try {
-      const options = { attachments: false, workspaceFiles: false, scanCreated: false, spills: false, conversationFolder: true, imageCache: false }
-      const preview = await harness.call('preview', { ids: [id], options })
-      assert.equal(preview.value.sessions[0].conversationFolder.unknownCount, 1)
-      assert.equal(preview.value.sessions[0].conversationFolder.deletable, false)
-      const deleted = await harness.call('delete', {
-        ids: [id], options, previewToken: preview.value.previewToken,
-        confirmed: true, files: [], attachments: [],
-      })
-      assert.equal(deleted.ok, true)
-      assert.equal(deleted.value.conversation.skipped, 1)
-      await access(join(folder, 'notes.md'))
-    } finally {
-      await harness.cleanup()
-    }
-  })
-
-  await t.test('explicit unknown-folder override removes the folder', async () => {
-    const workspacePath = join(tmpdir(), `dsh-override-ws-${Date.now()}-${sequence}`)
-    await mkdir(workspacePath, { recursive: true })
-    const id = nextId()
-    const folder = join(workspacePath, 'conversations', 'conversation')
-    await mkdir(join(folder, 'work'), { recursive: true })
-    await writeFile(join(folder, 'notes.md'), 'user notes')
-    await writeFile(join(folder, 'session.json'), JSON.stringify({ sessionId: id, workspace: workspacePath, folder: 'conversation' }))
-    await writeFile(join(workspacePath, 'conversations', 'index.json'), JSON.stringify({ [id]: { folder: 'conversation' } }))
-    const harness = await makeHarness({
-      id,
-      workspacePath,
-      events: [{ type: 'working-directory/change', seq: 0, time: Date.now(), data: { cwd: folder } }],
-    })
-    try {
-      const options = { attachments: false, workspaceFiles: false, scanCreated: false, spills: false, conversationFolder: true, allowUnknownFolderEntries: true, imageCache: false }
-      const preview = await harness.call('preview', { ids: [id], options })
-      assert.equal(preview.value.sessions[0].conversationFolder.deletable, true)
-      const deleted = await harness.call('delete', {
-        ids: [id], options, previewToken: preview.value.previewToken,
-        confirmed: true, files: [], attachments: [],
-      })
-      assert.equal(deleted.ok, true)
-      await assert.rejects(access(folder), /ENOENT/)
-    } finally {
-      await harness.cleanup()
-    }
-  })
-
-  await t.test('conversation index keeps unrelated entries', async () => {
-    const workspacePath = join(tmpdir(), `dsh-index-ws-${Date.now()}-${sequence}`)
-    await mkdir(workspacePath, { recursive: true })
-    const id = nextId()
-    const folder = join(workspacePath, 'conversations', 'conversation')
-    await mkdir(folder, { recursive: true })
-    await writeFile(join(folder, 'session.json'), JSON.stringify({ sessionId: id, workspace: workspacePath, folder: 'conversation' }))
-    const index = { [id]: { folder: 'conversation' }, 'session-other': { folder: 'other' } }
-    await writeFile(join(workspacePath, 'conversations', 'index.json'), JSON.stringify(index))
-    const harness = await makeHarness({
-      id,
-      workspacePath,
-      events: [{ type: 'working-directory/change', seq: 0, time: Date.now(), data: { cwd: folder } }],
-    })
-    try {
-      const options = { attachments: false, workspaceFiles: false, scanCreated: false, spills: false, conversationFolder: true, imageCache: false }
-      const preview = await harness.call('preview', { ids: [id], options })
-      const deleted = await harness.call('delete', {
-        ids: [id], options, previewToken: preview.value.previewToken,
-        confirmed: true, files: [], attachments: [],
-      })
-      assert.equal(deleted.ok, true)
-      await assert.rejects(access(folder), /ENOENT/)
-      const after = JSON.parse(await readFile(join(workspacePath, 'conversations', 'index.json'), 'utf8'))
-      assert.equal(after[id], undefined)
-      assert.deepEqual(after['session-other'], { folder: 'other' })
-    } finally {
-      await harness.cleanup()
-    }
-  })
-
-  await t.test('omitted options keep files and folders untouched', async () => {
-    const workspacePath = join(tmpdir(), `dsh-default-ws-${Date.now()}-${sequence}`)
-    await mkdir(workspacePath, { recursive: true })
-    const file = join(workspacePath, 'keep.txt')
-    await writeFile(file, 'keep')
-    const harness = await makeHarness({
-      workspacePath,
-      events: [{
-        type: 'tool/call', seq: 0, time: Date.now(),
-        data: { turn: 1, step: 1, callId: 'c1', name: 'write', arguments: JSON.stringify({ file_path: file }) },
-      }],
-    })
-    try {
-      const preview = await harness.call('preview', { ids: [harness.id], options: {} })
-      assert.equal(preview.value.files.length, 0)
-      assert.equal(preview.value.options.workspaceFiles, false)
-      assert.equal(preview.value.options.conversationFolder, false)
-      const deleted = await harness.call('delete', {
-        ids: [harness.id], options: {}, previewToken: preview.value.previewToken,
-        confirmed: true, files: [], attachments: [],
-      })
-      assert.equal(deleted.ok, true)
-      await access(file)
-    } finally {
-      await harness.cleanup()
-    }
-  })
-
-  await t.test('a live remaining Session contributes its live references', async () => {
-    const workspacePath = join(tmpdir(), `dsh-live-ws-${Date.now()}-${sequence}`)
-    await mkdir(workspacePath, { recursive: true })
-    const file = join(workspacePath, 'live-shared.txt')
-    await writeFile(file, 'shared')
-    const id = nextId()
-    const remainingId = nextId()
-    const event = {
-      type: 'tool/call', seq: 0, time: Date.now(),
-      data: { turn: 1, step: 1, callId: 'c1', name: 'write', arguments: JSON.stringify({ file_path: file }) },
-    }
-    const live = { snapshotEvents() { return [event] } }
-    const harness = await makeHarness({
-      id,
-      workspacePath,
-      eventsById: new Map([[id, [event]], [remainingId, []]]),
-      snapshots: [
-        { header: { id, cwd: workspacePath, createdAt: Date.now() - 600000 }, revision: 'r1' },
-        { header: { id: remainingId, cwd: workspacePath, createdAt: Date.now() - 900000 }, revision: 'r2' },
-      ],
-      live: [[remainingId, live]],
-    })
-    try {
-      const options = { attachments: false, workspaceFiles: true, scanCreated: false, spills: false, conversationFolder: false, imageCache: false }
-      const preview = await harness.call('preview', { ids: [id], options })
-      assert.equal(preview.value.files.length, 1)
-      assert.equal(preview.value.files[0].sharedWith.length, 1)
-      assert.equal(preview.value.files[0].deletable, false)
-    } finally {
-      await harness.cleanup()
-    }
-  })
-
-  await t.test('a failed workspace detach keeps the Session archived', async () => {
-    const harness = await makeHarness({ detachError: true })
-    try {
-      const options = { attachments: false, workspaceFiles: false, scanCreated: false, spills: false, conversationFolder: false, imageCache: false }
-      const preview = await harness.call('preview', { ids: [harness.id], options })
-      const deleted = await harness.call('delete', {
-        ids: [harness.id], options, previewToken: preview.value.previewToken,
-        confirmed: true, files: [], attachments: [],
-      })
-      assert.equal(deleted.ok, true)
-      assert.equal(deleted.value.sessions.removed, 1)
-      assert.equal(deleted.value.errors.some((error) => error.scope === 'workspace'), true)
-      assert.equal(deleted.value.sessions.deferred, 1)
-      assert.equal(harness.archived.has(harness.id), true)
-      await assert.rejects(access(harness.sessionDir), /ENOENT/)
-      const pending = JSON.parse(await readFile(join(harness.home, 'session-cleaner-pending.json'), 'utf8'))
-      assert.ok(pending.includes(harness.id))
-      const journal = JSON.parse(await readFile(join(harness.home, 'session-cleaner-journal.json'), 'utf8'))
-      assert.equal(journal.status, 'partial')
-      assert.equal(journal.phase, 'done')
-      assert.ok(journal.completedSessions.includes(harness.id))
-      assert.ok(journal.pending.includes(harness.id))
-    } finally {
-      await harness.cleanup()
-    }
-  })
-
-  await t.test('a completed cleanup writes a journal record', async () => {
-    const harness = await makeHarness()
-    try {
-      const options = { attachments: false, workspaceFiles: false, scanCreated: false, spills: false, conversationFolder: false, imageCache: false }
-      const preview = await harness.call('preview', { ids: [harness.id], options })
-      const deleted = await harness.call('delete', {
-        ids: [harness.id], options, previewToken: preview.value.previewToken,
-        confirmed: true, files: [], attachments: [],
-      })
-      assert.equal(deleted.ok, true)
-      const journal = await harness.call('journal', {})
-      assert.equal(journal.ok, true)
-      assert.equal(journal.value.journal.status, 'completed')
-      assert.equal(journal.value.journal.phase, 'done')
-      assert.deepEqual(journal.value.journal.ids, [harness.id])
-      assert.deepEqual(journal.value.journal.completedSessions, [harness.id])
-      assert.match(journal.value.journal.fingerprintHash, /^[0-9a-f]{64}$/)
-      assert.equal(journal.value.journal.summary.removedSessions, 1)
-    } finally {
-      await harness.cleanup()
-    }
-  })
-
-  await t.test('a running journal is marked interrupted at startup', async () => {
-    const id = nextId()
-    const harness = await makeHarness({
-      id,
-      journal: {
-        version: 1,
-        id: 'interrupted-task',
-        createdAt: Date.now() - 1000,
-        updatedAt: Date.now() - 1000,
-        status: 'running',
-        phase: 'bookkeeping',
-        ids: [id],
-        options: {},
-        completedSessions: [id],
-        failedSessions: [],
-        pending: [id],
-        summary: null,
-        errors: [],
-        warnings: [],
-      },
-    })
-    try {
-      await new Promise((resolve) => setTimeout(resolve, 100))
-      const journal = await harness.call('journal', {})
-      assert.equal(journal.value.journal.status, 'interrupted')
-      assert.equal(journal.value.journal.phase, 'bookkeeping')
-      assert.equal(typeof journal.value.journal.interruptedAt, 'number')
-    } finally {
-      await harness.cleanup()
-    }
-  })
-
-  await t.test('interrupted journal recovers bookkeeping for a removed log', async () => {
-    const id = nextId()
-    const harness = await makeHarness({
-      id,
-      skipSessionDirs: [id],
-      journal: {
-        version: 1,
-        id: 'recover-task',
-        createdAt: Date.now() - 1000,
-        updatedAt: Date.now() - 1000,
-        status: 'running',
-        phase: 'bookkeeping',
-        ids: [id],
-        options: {},
-        completedSessions: [id],
-        failedSessions: [],
-        pending: [],
-        summary: null,
-        errors: [],
-        warnings: [],
-      },
-    })
-    try {
-      await new Promise((resolve) => setTimeout(resolve, 200))
-      assert.equal(harness.archived.has(id), false)
-      assert.ok(harness.workspace.detached.includes(id))
-      assert.equal(await access(join(harness.home, 'session-cleaner-pending.json')).then(() => true, () => false), false)
-    } finally {
-      await harness.cleanup()
-    }
-  })
-
-  await t.test('an explicit file reference blocks both folder cleanups', async () => {
-    const workspacePath = join(tmpdir(), `dsh-shared-file-ws-${Date.now()}-${sequence}`)
-    const id = nextId()
-    const otherId = nextId()
-    const folder = join(workspacePath, 'conversations', 'conversation')
-    await mkdir(join(folder, 'work'), { recursive: true })
-    await mkdir(join(folder, 'out'), { recursive: true })
-    await writeFile(join(folder, 'work', 'draft.txt'), 'draft')
-    const shared = join(folder, 'out', 'shared.txt')
-    await writeFile(shared, 'shared')
-    await writeFile(join(folder, 'session.json'), JSON.stringify({ sessionId: id, workspace: workspacePath, folder: 'conversation' }))
-    await writeFile(join(workspacePath, 'conversations', 'index.json'), JSON.stringify({ [id]: { folder: 'conversation' } }))
-    const cwdEvent = { type: 'working-directory/change', seq: 0, time: Date.now(), data: { cwd: folder } }
-    const presentEvent = {
-      type: 'tool/call', seq: 0, time: Date.now(),
-      data: { turn: 1, step: 1, callId: 'c1', name: 'present', arguments: JSON.stringify({ files: [{ path: shared }] }) },
-    }
-    const harness = await makeHarness({
-      id,
-      workspacePath,
-      eventsById: new Map([[id, [cwdEvent]], [otherId, [presentEvent]]]),
-      snapshots: [
-        { header: { id, cwd: workspacePath, createdAt: Date.now() - 600000 }, revision: 'r1' },
-        { header: { id: otherId, cwd: workspacePath, createdAt: Date.now() - 900000 }, revision: 'r2' },
-      ],
-    })
-    try {
-      const options = { attachments: false, workspaceFiles: false, scanCreated: false, spills: false, conversationFolder: true, imageCache: false }
-      const preview = await harness.call('preview', { ids: [id], options })
-      const entry = preview.value.sessions[0].conversationFolder
-      assert.equal(entry.deletable, false)
-      assert.ok(entry.sharedWith.includes(otherId))
-      assert.deepEqual(entry.sharedReasons.find((item) => item.id === otherId).reasons, ['out-file'])
-      const list = await harness.call('folders', {})
-      const row = list.value.folders.find((item) => item.name === 'conversation')
-      assert.ok(row.sharedWith.includes(otherId))
-      assert.equal(row.allDeletable, false)
-      assert.equal(row.keepOutDeletable, true)
-      const deleted = await harness.call('delete', {
-        ids: [id], options, previewToken: preview.value.previewToken,
-        confirmed: true, files: [], attachments: [],
-      })
-      assert.equal(deleted.ok, true)
-      assert.equal(deleted.value.conversation.skipped, 1)
-      await access(shared)
-      const after = await harness.call('folders', {})
-      const afterRow = after.value.folders.find((item) => item.name === 'conversation')
-      const kept = await harness.call('folders-delete', {
-        previewToken: after.value.previewToken,
-        confirmed: true,
-        folders: [{ key: afterRow.key, mode: 'keepOut' }],
-      })
-      assert.equal(kept.ok, true)
-      assert.equal(kept.value.folders.keptOut, 1)
-      await assert.rejects(access(join(folder, 'work')), /ENOENT/)
-      await access(shared)
-    } finally {
-      await harness.cleanup()
-    }
-  })
-
-  await t.test('a nested cwd blocks both folder cleanups', async () => {
-    const workspacePath = join(tmpdir(), `dsh-nested-cwd-ws-${Date.now()}-${sequence}`)
-    const id = nextId()
-    const otherId = nextId()
-    const folder = join(workspacePath, 'conversations', 'conversation')
-    await mkdir(join(folder, 'work'), { recursive: true })
-    await writeFile(join(folder, 'session.json'), JSON.stringify({ sessionId: id, workspace: workspacePath, folder: 'conversation' }))
-    await writeFile(join(workspacePath, 'conversations', 'index.json'), JSON.stringify({ [id]: { folder: 'conversation' } }))
-    const cwdEvent = { type: 'working-directory/change', seq: 0, time: Date.now(), data: { cwd: folder } }
-    const nestedEvent = { type: 'working-directory/change', seq: 0, time: Date.now(), data: { cwd: join(folder, 'work') } }
-    const harness = await makeHarness({
-      id,
-      workspacePath,
-      eventsById: new Map([[id, [cwdEvent]], [otherId, [nestedEvent]]]),
-      snapshots: [
-        { header: { id, cwd: workspacePath, createdAt: Date.now() - 600000 }, revision: 'r1' },
-        { header: { id: otherId, cwd: workspacePath, createdAt: Date.now() - 900000 }, revision: 'r2' },
-      ],
-    })
-    try {
-      const options = { attachments: false, workspaceFiles: false, scanCreated: false, spills: false, conversationFolder: true, imageCache: false }
-      const preview = await harness.call('preview', { ids: [id], options })
-      const entry = preview.value.sessions[0].conversationFolder
-      assert.equal(entry.deletable, false)
-      assert.deepEqual(entry.sharedReasons.find((item) => item.id === otherId).reasons, ['nested-cwd'])
-      const list = await harness.call('folders', {})
-      const row = list.value.folders.find((item) => item.name === 'conversation')
-      assert.equal(row.allDeletable, false)
-      assert.ok(row.sharedWith.includes(otherId))
-    } finally {
-      await harness.cleanup()
-    }
-  })
-
-  await t.test('a similar sibling directory is not treated as contained', async () => {
-    const workspacePath = join(tmpdir(), `dsh-prefix-ws-${Date.now()}-${sequence}`)
-    const id = nextId()
-    const otherId = nextId()
-    const folder = join(workspacePath, 'conversations', 'conversation-a')
-    const sibling = join(workspacePath, 'conversations', 'conversation-ab')
-    await mkdir(folder, { recursive: true })
-    await mkdir(sibling, { recursive: true })
-    await writeFile(join(folder, 'session.json'), JSON.stringify({ sessionId: id, workspace: workspacePath, folder: 'conversation-a' }))
-    await writeFile(join(workspacePath, 'conversations', 'index.json'), JSON.stringify({ [id]: { folder: 'conversation-a' } }))
-    const cwdEvent = { type: 'working-directory/change', seq: 0, time: Date.now(), data: { cwd: folder } }
-    const siblingEvent = { type: 'working-directory/change', seq: 0, time: Date.now(), data: { cwd: sibling } }
-    const harness = await makeHarness({
-      id,
-      workspacePath,
-      eventsById: new Map([[id, [cwdEvent]], [otherId, [siblingEvent]]]),
-      snapshots: [
-        { header: { id, cwd: workspacePath, createdAt: Date.now() - 600000 }, revision: 'r1' },
-        { header: { id: otherId, cwd: workspacePath, createdAt: Date.now() - 900000 }, revision: 'r2' },
-      ],
-    })
-    try {
-      const options = { attachments: false, workspaceFiles: false, scanCreated: false, spills: false, conversationFolder: true, imageCache: false }
-      const preview = await harness.call('preview', { ids: [id], options })
-      assert.equal(preview.value.sessions[0].conversationFolder.deletable, true)
-      const list = await harness.call('folders', {})
-      const row = list.value.folders.find((item) => item.name === 'conversation-a')
-      assert.equal(row.allDeletable, true)
-    } finally {
-      await harness.cleanup()
-    }
-  })
-
-  await t.test('a file recreated after the Session is not selected by default', async () => {
-    const workspacePath = join(tmpdir(), `dsh-time-ws-${Date.now()}-${sequence}`)
-    await mkdir(workspacePath, { recursive: true })
-    const file = join(workspacePath, 'recreated.txt')
-    await writeFile(file, 'new')
-    const id = nextId()
-    const createdAt = Date.now() - 3600000
-    const eventTime = Date.now() - 3000000
-    const harness = await makeHarness({
-      id,
-      workspacePath,
-      snapshots: [{ header: { id, cwd: workspacePath, createdAt }, revision: 'r1' }],
-      events: [{
-        type: 'tool/call', seq: 0, time: eventTime,
-        data: { turn: 1, step: 1, callId: 'c1', name: 'edit', arguments: JSON.stringify({ file_path: file }) },
-      }],
-    })
-    try {
-      const options = { attachments: false, workspaceFiles: true, scanCreated: false, spills: false, conversationFolder: false, imageCache: false }
-      const preview = await harness.call('preview', { ids: [id], options })
-      assert.equal(preview.value.files[0].timeEvidence, 'after-session')
-      assert.equal(preview.value.files[0].createdDuring, false)
-      assert.equal(preview.value.files[0].selectedByDefault, false)
-      assert.equal(preview.value.files[0].deletable, true)
-    } finally {
-      await harness.cleanup()
-    }
-  })
-
-  await t.test('a changed file invalidates the preview', async () => {
-    const workspacePath = join(tmpdir(), `dsh-change-ws-${Date.now()}-${sequence}`)
-    await mkdir(workspacePath, { recursive: true })
-    const file = join(workspacePath, 'changing.txt')
-    await writeFile(file, 'before')
-    const harness = await makeHarness({
-      workspacePath,
-      events: [{
-        type: 'tool/call', seq: 0, time: Date.now(),
-        data: { turn: 1, step: 1, callId: 'c1', name: 'write', arguments: JSON.stringify({ file_path: file }) },
-      }],
-    })
-    try {
-      const options = { attachments: false, workspaceFiles: true, scanCreated: false, spills: false, conversationFolder: false, imageCache: false }
-      const preview = await harness.call('preview', { ids: [harness.id], options })
-      await writeFile(file, 'changed content is longer')
-      const deleted = await harness.call('delete', {
-        ids: [harness.id], options, previewToken: preview.value.previewToken,
-        confirmed: true, files: [file], attachments: [],
-      })
-      assert.equal(deleted.ok, false)
-      assert.equal(deleted.error.code, 'stale-preview')
-      await access(file)
-    } finally {
-      await harness.cleanup()
-    }
-  })
-
-  await t.test('a changed Session log invalidates the preview', async () => {
-    const harness = await makeHarness()
-    try {
-      const options = { attachments: false, workspaceFiles: false, scanCreated: false, spills: false, conversationFolder: false, imageCache: false }
-      const preview = await harness.call('preview', { ids: [harness.id], options })
-      await writeFile(join(harness.sessionDir, 'session.v4.jsonl.zstd.lock'), 'lock')
-      const deleted = await harness.call('delete', {
-        ids: [harness.id], options, previewToken: preview.value.previewToken,
-        confirmed: true, files: [], attachments: [],
-      })
-      assert.equal(deleted.ok, false)
-      assert.equal(deleted.error.code, 'stale-preview')
+      await new Promise((resolve) => setTimeout(resolve, 150))
+      assert.equal(harness.archived.has(id), true)
+      assert.deepEqual(harness.workspace.detached, [])
       await access(harness.sessionDir)
-    } finally {
-      await harness.cleanup()
-    }
-  })
-
-  await t.test('a new out file invalidates the folder preview', async () => {
-    const workspacePath = join(tmpdir(), `dsh-out-change-ws-${Date.now()}-${sequence}`)
-    const id = nextId()
-    const folder = join(workspacePath, 'conversations', 'conversation')
-    await mkdir(join(folder, 'out'), { recursive: true })
-    await writeFile(join(folder, 'out', 'before.txt'), 'before')
-    await writeFile(join(folder, 'session.json'), JSON.stringify({ sessionId: id, workspace: workspacePath, folder: 'conversation' }))
-    await writeFile(join(workspacePath, 'conversations', 'index.json'), JSON.stringify({ [id]: { folder: 'conversation' } }))
-    const harness = await makeHarness({
-      id,
-      workspacePath,
-      events: [{ type: 'working-directory/change', seq: 0, time: Date.now(), data: { cwd: folder } }],
-    })
-    try {
-      const options = { attachments: false, workspaceFiles: false, scanCreated: false, spills: false, conversationFolder: true, imageCache: false }
-      const preview = await harness.call('preview', { ids: [id], options })
-      assert.equal(preview.value.sessions[0].conversationFolder.deletable, true)
-      await writeFile(join(folder, 'out', 'after.txt'), 'after')
-      const deleted = await harness.call('delete', {
-        ids: [id], options, previewToken: preview.value.previewToken,
-        confirmed: true, files: [], attachments: [],
-      })
-      assert.equal(deleted.ok, false)
-      assert.equal(deleted.error.code, 'stale-preview')
-      await access(join(folder, 'out', 'after.txt'))
-    } finally {
-      await harness.cleanup()
-    }
-  })
-
-  await t.test('a new work file invalidates the folder-list token', async () => {
-    const workspacePath = join(tmpdir(), `dsh-work-change-ws-${Date.now()}-${sequence}`)
-    const id = nextId()
-    const folder = join(workspacePath, 'conversations', 'conversation')
-    await mkdir(join(folder, 'work'), { recursive: true })
-    await writeFile(join(folder, 'work', 'before.py'), 'before')
-    await writeFile(join(folder, 'session.json'), JSON.stringify({ sessionId: id, workspace: workspacePath, folder: 'conversation' }))
-    await writeFile(join(workspacePath, 'conversations', 'index.json'), JSON.stringify({ [id]: { folder: 'conversation' } }))
-    const harness = await makeHarness({ id, workspacePath })
-    try {
-      const list = await harness.call('folders', {})
-      const row = list.value.folders.find((entry) => entry.name === 'conversation')
-      await writeFile(join(folder, 'work', 'after.py'), 'after')
-      const result = await harness.call('folders-delete', {
-        previewToken: list.value.previewToken,
-        confirmed: true,
-        folders: [{ key: row.key, mode: 'keepOut' }],
-      })
-      assert.equal(result.ok, false)
-      assert.equal(result.error.code, 'stale-preview')
-      await access(join(folder, 'work', 'after.py'))
-    } finally {
-      await harness.cleanup()
-    }
-  })
-
-  await t.test('an out-only change still allows keep-out cleanup', async () => {
-    const workspacePath = join(tmpdir(), `dsh-out-keep-ws-${Date.now()}-${sequence}`)
-    const id = nextId()
-    const folder = join(workspacePath, 'conversations', 'conversation')
-    await mkdir(join(folder, 'work'), { recursive: true })
-    await mkdir(join(folder, 'out'), { recursive: true })
-    await writeFile(join(folder, 'work', 'draft.py'), 'draft')
-    await writeFile(join(folder, 'out', 'before.txt'), 'before')
-    await writeFile(join(folder, 'session.json'), JSON.stringify({ sessionId: id, workspace: workspacePath, folder: 'conversation' }))
-    await writeFile(join(workspacePath, 'conversations', 'index.json'), JSON.stringify({ [id]: { folder: 'conversation' } }))
-    const harness = await makeHarness({ id, workspacePath })
-    try {
-      const list = await harness.call('folders', {})
-      const row = list.value.folders.find((entry) => entry.name === 'conversation')
-      await writeFile(join(folder, 'out', 'after.txt'), 'after')
-      const result = await harness.call('folders-delete', {
-        previewToken: list.value.previewToken,
-        confirmed: true,
-        folders: [{ key: row.key, mode: 'keepOut' }],
-      })
-      assert.equal(result.ok, true)
-      assert.equal(result.value.folders.keptOut, 1)
-      await assert.rejects(access(join(folder, 'work')), /ENOENT/)
-      await access(join(folder, 'out', 'after.txt'))
-    } finally {
-      await harness.cleanup()
-    }
-  })
-
-  await t.test('an unrelated folder change does not invalidate the selected folder', async () => {
-    const workspacePath = join(tmpdir(), `dsh-unrelated-ws-${Date.now()}-${sequence}`)
-    const first = join(workspacePath, 'conversations', 'conversation-a')
-    const second = join(workspacePath, 'conversations', 'conversation-b')
-    await mkdir(join(first, 'work'), { recursive: true })
-    await mkdir(join(second, 'work'), { recursive: true })
-    await writeFile(join(first, 'work', 'a.py'), 'a')
-    await writeFile(join(second, 'work', 'b.py'), 'b')
-    const harness = await makeHarness({ workspacePath })
-    try {
-      const list = await harness.call('folders', {})
-      const row = list.value.folders.find((entry) => entry.name === 'conversation-a')
-      await writeFile(join(second, 'work', 'new.py'), 'new')
-      const result = await harness.call('folders-delete', {
-        previewToken: list.value.previewToken,
-        confirmed: true,
-        folders: [{ key: row.key, mode: 'all' }],
-      })
-      assert.equal(result.ok, true)
-      assert.equal(result.value.folders.removed, 1)
-      await assert.rejects(access(first), /ENOENT/)
-      await access(join(second, 'work', 'new.py'))
-    } finally {
-      await harness.cleanup()
-    }
-  })
-
-  await t.test('concurrent execution of one preview token happens once', async () => {
-    const harness = await makeHarness()
-    try {
-      const options = { attachments: false, workspaceFiles: false, scanCreated: false, spills: false, conversationFolder: false, imageCache: false }
-      const preview = await harness.call('preview', { ids: [harness.id], options })
-      const payload = {
-        ids: [harness.id], options, previewToken: preview.value.previewToken,
-        confirmed: true, files: [], attachments: [],
-      }
-      const [first, second] = await Promise.all([
-        harness.call('delete', payload),
-        harness.call('delete', payload),
-      ])
-      assert.equal([first, second].filter((result) => result.ok).length, 1)
-      const failure = [first, second].find((result) => !result.ok)
-      assert.ok(['preview-in-use', 'preview-consumed'].includes(failure.error.code))
-    } finally {
-      await harness.cleanup()
-    }
-  })
-
-  await t.test('a live cross-process cleanup lock blocks deletion', async () => {
-    const harness = await makeHarness()
-    try {
-      const options = { attachments: false, workspaceFiles: false, scanCreated: false, spills: false, conversationFolder: false, imageCache: false }
-      const preview = await harness.call('preview', { ids: [harness.id], options })
-      const lock = join(harness.home, 'session-cleaner.lock')
-      await writeFile(lock, JSON.stringify({
-        token: 'foreign-lock',
-        pid: process.ppid,
-        label: 'other-host',
-        startedAt: Date.now(),
-      }))
-      const blocked = await harness.call('delete', {
-        ids: [harness.id], options, previewToken: preview.value.previewToken,
-        confirmed: true, files: [], attachments: [],
-      })
-      assert.equal(blocked.ok, false)
-      assert.equal(blocked.error.code, 'cleanup-locked')
-      await access(harness.sessionDir)
-      await rm(lock, { force: true })
-      const retried = await harness.call('delete', {
-        ids: [harness.id], options, previewToken: preview.value.previewToken,
-        confirmed: true, files: [], attachments: [],
-      })
-      assert.equal(retried.ok, true)
+      await assert.rejects(access(join(harness.home, 'session-cleaner-pending.json')), /ENOENT/)
     } finally {
       await harness.cleanup()
     }
@@ -1189,33 +606,26 @@ test('session cleaner safety regressions', async (t) => {
   await t.test('concurrent deletes preserve both pending ids', async () => {
     const firstId = nextId()
     const secondId = nextId()
-    const workspacePath = join(tmpdir(), `dsh-pending-ws-${Date.now()}-${sequence}`)
-    await mkdir(workspacePath, { recursive: true })
     const harness = await makeHarness({
       id: firstId,
-      workspacePath,
       snapshots: [
-        { header: { id: firstId, cwd: workspacePath, createdAt: Date.now() - 600000 }, revision: 'r1' },
-        { header: { id: secondId, cwd: workspacePath, createdAt: Date.now() - 900000 }, revision: 'r2' },
+        { header: { id: firstId, cwd: tmpdir(), createdAt: Date.now() - 600000 }, revision: 'r1' },
+        { header: { id: secondId, cwd: tmpdir(), createdAt: Date.now() - 900000 }, revision: 'r2' },
       ],
       sessionIds: [firstId, secondId],
       archivedIds: [firstId, secondId],
       agentStatus: 'idle',
-      live: [[firstId, { snapshotEvents() { return [] } }], [secondId, { snapshotEvents() { return [] } }]],
+      live: [
+        [firstId, { snapshotEvents() { return [] } }],
+        [secondId, { snapshotEvents() { return [] } }],
+      ],
     })
     try {
-      const options = { attachments: false, workspaceFiles: false, scanCreated: false, spills: false, conversationFolder: false, imageCache: false }
-      const firstPreview = await harness.call('preview', { ids: [firstId], options })
-      const secondPreview = await harness.call('preview', { ids: [secondId], options })
+      const firstPlan = await harness.call('prepare', { ids: [firstId] })
+      const secondPlan = await harness.call('prepare', { ids: [secondId] })
       const [first, second] = await Promise.all([
-        harness.call('delete', {
-          ids: [firstId], options, previewToken: firstPreview.value.previewToken,
-          confirmed: true, files: [], attachments: [],
-        }),
-        harness.call('delete', {
-          ids: [secondId], options, previewToken: secondPreview.value.previewToken,
-          confirmed: true, files: [], attachments: [],
-        }),
+        harness.call('delete', { ids: [firstId], confirmToken: firstPlan.value.confirmToken, confirmed: true }),
+        harness.call('delete', { ids: [secondId], confirmToken: secondPlan.value.confirmToken, confirmed: true }),
       ])
       assert.equal(first.ok, true)
       assert.equal(second.ok, true)
@@ -1226,219 +636,273 @@ test('session cleaner safety regressions', async (t) => {
     }
   })
 
-  await t.test('conversation folders can keep out or delete all', async () => {
-    const workspacePath = join(tmpdir(), `dsh-folders-ws-${Date.now()}-${sequence}`)
-    const id = nextId()
-    const folder = join(workspacePath, 'conversations', 'conversation')
-    await mkdir(join(folder, 'work'), { recursive: true })
-    await mkdir(join(folder, 'out'), { recursive: true })
-    await writeFile(join(folder, 'work', 'a.py'), 'print(1)')
-    await writeFile(join(folder, 'out', 'final.txt'), 'final')
-    await writeFile(join(folder, 'AGENTS.md'), 'rules')
-    await writeFile(join(folder, 'session.json'), JSON.stringify({ sessionId: id, workspace: workspacePath, folder: 'conversation' }))
-    await writeFile(join(workspacePath, 'conversations', 'index.json'), JSON.stringify({ [id]: { folder: 'conversation' } }))
-    const harness = await makeHarness({ id, workspacePath })
+  await t.test('changed Session log invalidates the confirmation token', async () => {
+    const harness = await makeHarness()
     try {
-      const list = await harness.call('folders', {})
-      assert.equal(list.ok, true)
-      const row = list.value.folders.find((entry) => entry.name === 'conversation')
-      assert.ok(row)
-      assert.equal(row.hasWork, true)
-      assert.equal(row.hasOut, true)
-      assert.ok(row.workBytes > 0)
-      assert.ok(row.outBytes > 0)
-      assert.equal(row.allDeletable, true)
-
-      const kept = await harness.call('folders-delete', {
-        previewToken: list.value.previewToken,
-        confirmed: true,
-        folders: [{ key: row.key, mode: 'keepOut' }],
-      })
-      assert.equal(kept.ok, true)
-      assert.equal(kept.value.folders.keptOut, 1)
-      await assert.rejects(access(join(folder, 'work')), /ENOENT/)
-      await assert.rejects(access(join(folder, 'AGENTS.md')), /ENOENT/)
-      await access(join(folder, 'out', 'final.txt'))
-      await access(join(folder, 'session.json'))
-      const indexAfterKeep = JSON.parse(await readFile(join(workspacePath, 'conversations', 'index.json'), 'utf8'))
-      assert.ok(indexAfterKeep[id])
-
-      const second = await harness.call('folders', {})
-      const secondRow = second.value.folders.find((entry) => entry.name === 'conversation')
-      assert.equal(secondRow.workBytes, 0)
-      assert.ok(secondRow.outBytes > 0)
-      const removed = await harness.call('folders-delete', {
-        previewToken: second.value.previewToken,
-        confirmed: true,
-        folders: [{ key: secondRow.key, mode: 'all' }],
-      })
-      assert.equal(removed.ok, true)
-      assert.equal(removed.value.folders.removed, 1)
-      await assert.rejects(access(folder), /ENOENT/)
-      const indexAfterAll = JSON.parse(await readFile(join(workspacePath, 'conversations', 'index.json'), 'utf8'))
-      assert.equal(indexAfterAll[id], undefined)
-    } finally {
-      await harness.cleanup()
-    }
-  })
-
-  await t.test('an orphan conversation folder can be deleted by name', async () => {
-    const workspacePath = join(tmpdir(), `dsh-orphan-ws-${Date.now()}-${sequence}`)
-    const folder = join(workspacePath, 'conversations', '2026-01-01_0000_orphan')
-    await mkdir(join(folder, 'work'), { recursive: true })
-    await mkdir(join(folder, 'out'), { recursive: true })
-    await writeFile(join(folder, 'work', 'tmp.bin'), 'tmp')
-    await writeFile(join(folder, 'out', 'keep.txt'), 'keep')
-    await writeFile(join(workspacePath, 'conversations', 'index.json'), JSON.stringify({
-      'session-orphan': { folder: '2026-01-01_0000_orphan' },
-    }))
-    const harness = await makeHarness({ workspacePath })
-    try {
-      const list = await harness.call('folders', {})
-      const row = list.value.folders.find((entry) => entry.name === '2026-01-01_0000_orphan')
-      assert.equal(row.state, 'orphan')
-      assert.equal(row.metadataState, 'missing')
-      const removed = await harness.call('folders-delete', {
-        previewToken: list.value.previewToken,
-        confirmed: true,
-        folders: [{ key: row.key, mode: 'all' }],
-      })
-      assert.equal(removed.ok, true)
-      await assert.rejects(access(folder), /ENOENT/)
-      const index = JSON.parse(await readFile(join(workspacePath, 'conversations', 'index.json'), 'utf8'))
-      assert.equal(index['session-orphan'], undefined)
-    } finally {
-      await harness.cleanup()
-    }
-  })
-
-  await t.test('a folder shared by another Session is blocked from folder cleanup', async () => {
-    const workspacePath = join(tmpdir(), `dsh-folder-shared-ws-${Date.now()}-${sequence}`)
-    const id = nextId()
-    const otherId = nextId()
-    const folder = join(workspacePath, 'conversations', 'conversation')
-    await mkdir(join(folder, 'work'), { recursive: true })
-    await writeFile(join(folder, 'work', 'a.py'), 'x')
-    await writeFile(join(folder, 'session.json'), JSON.stringify({ sessionId: id, workspace: workspacePath, folder: 'conversation' }))
-    const cwdEvent = { type: 'working-directory/change', seq: 0, time: Date.now(), data: { cwd: folder } }
-    const harness = await makeHarness({
-      id,
-      workspacePath,
-      eventsById: new Map([[id, [cwdEvent]], [otherId, [cwdEvent]]]),
-      snapshots: [
-        { header: { id, cwd: workspacePath, createdAt: Date.now() - 600000 }, revision: 'r1' },
-        { header: { id: otherId, cwd: workspacePath, createdAt: Date.now() - 900000 }, revision: 'r2' },
-      ],
-    })
-    try {
-      const list = await harness.call('folders', {})
-      const row = list.value.folders.find((entry) => entry.name === 'conversation')
-      assert.equal(row.sharedWith.includes(otherId), true)
-      assert.equal(row.allDeletable, false)
-      assert.equal(row.keepOutDeletable, false)
-    } finally {
-      await harness.cleanup()
-    }
-  })
-
-  await t.test('a loaded Session folder can still be cleaned without restarting', async () => {
-    const workspacePath = join(tmpdir(), `dsh-folder-open-ws-${Date.now()}-${sequence}`)
-    const id = nextId()
-    const folder = join(workspacePath, 'conversations', 'conversation')
-    await mkdir(join(folder, 'work'), { recursive: true })
-    await mkdir(join(folder, 'out'), { recursive: true })
-    await writeFile(join(folder, 'work', 'a.py'), 'x')
-    await writeFile(join(folder, 'out', 'final.txt'), 'done')
-    await writeFile(join(folder, 'session.json'), JSON.stringify({ sessionId: id, workspace: workspacePath, folder: 'conversation' }))
-    const harness = await makeHarness({
-      id,
-      workspacePath,
-      live: [[id, { snapshotEvents() { return [] } }]],
-    })
-    try {
-      const list = await harness.call('folders', {})
-      const row = list.value.folders.find((entry) => entry.name === 'conversation')
-      assert.equal(row.open, true)
-      assert.equal(row.keepOutDeletable, true)
-      const result = await harness.call('folders-delete', {
-        previewToken: list.value.previewToken,
-        confirmed: true,
-        folders: [{ key: row.key, mode: 'keepOut' }],
-      })
-      assert.equal(result.ok, true)
-      assert.equal(result.value.folders.keptOut, 1)
-      await assert.rejects(access(join(folder, 'work')), /ENOENT/)
-      await access(join(folder, 'out', 'final.txt'))
-    } finally {
-      await harness.cleanup()
-    }
-  })
-
-  await t.test('nested baseDir is recognized through facts', async () => {
-    const workspacePath = join(tmpdir(), `dsh-nested-ws-${Date.now()}-${sequence}`)
-    await mkdir(workspacePath, { recursive: true })
-    const id = nextId()
-    const folder = join(workspacePath, 'archives', 'conversations', 'conversation')
-    await mkdir(folder, { recursive: true })
-    await writeFile(join(folder, 'session.json'), JSON.stringify({ sessionId: id, workspace: workspacePath, folder: 'conversation' }))
-    const harness = await makeHarness({
-      id,
-      workspacePath,
-      events: [{ type: 'working-directory/change', seq: 0, time: Date.now(), data: { cwd: folder } }],
-    })
-    try {
-      const options = { attachments: false, workspaceFiles: false, scanCreated: false, spills: false, conversationFolder: true, imageCache: false }
-      const preview = await harness.call('preview', { ids: [id], options })
-      assert.equal(preview.value.sessions[0].conversationFolder.path, folder)
-      assert.equal(preview.value.sessions[0].conversationFolder.deletable, true)
+      const prepared = await harness.call('prepare', { ids: [harness.id] })
+      await writeFile(join(harness.sessionDir, 'session.v4.jsonl.zstd.lock'), 'lock')
       const deleted = await harness.call('delete', {
-        ids: [id], options, previewToken: preview.value.previewToken,
-        confirmed: true, files: [], attachments: [],
+        ids: [harness.id],
+        confirmToken: prepared.value.confirmToken,
+        confirmed: true,
+      })
+      assert.equal(deleted.ok, false)
+      assert.equal(deleted.error.code, 'stale-plan')
+      await access(harness.sessionDir)
+    } finally {
+      await harness.cleanup()
+    }
+  })
+
+  await t.test('unreadable log (EACCES) keeps checkpoint and archive bookkeeping intact', async () => {
+    const harness = await makeHarness({ projection: true })
+    try {
+      const projPath = join(harness.home, 'storages', 'session_projcache', 'sessions', `${harness.id}.json`)
+      await withTestHooks({
+        fsError: fsErrorFor('listNames', harness.sessionDir, 'EACCES'),
+      }, async () => {
+        const prepared = await harness.call('prepare', { ids: [harness.id] })
+        assert.equal(prepared.ok, true)
+        assert.match(prepared.value.sessions[0].logError, /permission denied/)
+
+        const deleted = await harness.call('delete', {
+          ids: [harness.id],
+          confirmToken: prepared.value.confirmToken,
+          confirmed: true,
+        })
+        assert.equal(deleted.ok, true)
+        assert.equal(deleted.value.sessions.removed, 0)
+        assert.equal(deleted.value.projection.removed, 0)
+        assert.equal(deleted.value.errors.some((error) => error.scope === 'session-log'), true)
+        assert.equal(harness.archived.has(harness.id), true)
+        await access(harness.sessionDir)
+        await access(projPath)
+      })
+    } finally {
+      await harness.cleanup()
+    }
+  })
+
+  await t.test('failed workspace detach keeps Session archived and queues pending retry', async () => {
+    const harness = await makeHarness({ detachError: true })
+    try {
+      const prepared = await harness.call('prepare', { ids: [harness.id] })
+      const deleted = await harness.call('delete', {
+        ids: [harness.id],
+        confirmToken: prepared.value.confirmToken,
+        confirmed: true,
       })
       assert.equal(deleted.ok, true)
-      await assert.rejects(access(folder), /ENOENT/)
+      assert.equal(deleted.value.sessions.removed, 1)
+      assert.equal(deleted.value.sessions.deferred, 1)
+      assert.equal(deleted.value.errors.some((error) => error.scope === 'workspace'), true)
+      assert.equal(harness.archived.has(harness.id), true)
+      await assert.rejects(access(harness.sessionDir), /ENOENT/)
+      const pending = JSON.parse(await readFile(join(harness.home, 'session-cleaner-pending.json'), 'utf8'))
+      assert.ok(pending.includes(harness.id))
     } finally {
       await harness.cleanup()
     }
   })
 
-  await t.test('an incomplete lock file blocks deletion instead of being stolen', async () => {
+  await t.test('partial batch log failure protects surviving Session attachments and spill directory', async () => {
+    const failedId = nextId()
+    const okId = nextId()
+    const sharedDigest = '6'.repeat(64)
+    const failedOnlyDigest = '7'.repeat(64)
+    const okOnlyDigest = '8'.repeat(64)
+    const harness = await makeHarness({
+      id: failedId,
+      spillRoot: true,
+      sessionIds: [failedId, okId],
+      archivedIds: [failedId, okId],
+      snapshots: [
+        { header: { id: failedId, cwd: tmpdir(), createdAt: Date.now() - 600000 }, revision: 'r1' },
+        { header: { id: okId, cwd: tmpdir(), createdAt: Date.now() - 500000 }, revision: 'r2' },
+      ],
+      eventsById: new Map([
+        [failedId, [attachmentEvent(`sha256:${sharedDigest}`), attachmentEvent(`sha256:${failedOnlyDigest}`)]],
+        [okId, [attachmentEvent(`sha256:${sharedDigest}`), attachmentEvent(`sha256:${okOnlyDigest}`)]],
+      ]),
+    })
+    try {
+      const makeObj = async (digest) => {
+        const dir = join(harness.home, 'attachments', 'v1', 'objects', digest.slice(0, 2))
+        await mkdir(dir, { recursive: true })
+        const file = join(dir, digest)
+        await writeFile(file, 'blob')
+        return file
+      }
+      const sharedObj = await makeObj(sharedDigest)
+      const failedObj = await makeObj(failedOnlyDigest)
+      const okObj = await makeObj(okOnlyDigest)
+
+      const failedSpill = join(harness.spillRoot, spillHashDir(failedId))
+      const okSpill = join(harness.spillRoot, spillHashDir(okId))
+      await mkdir(failedSpill, { recursive: true })
+      await mkdir(okSpill, { recursive: true })
+      await writeFile(join(failedSpill, 'a.txt'), 'a')
+      await writeFile(join(okSpill, 'b.txt'), 'b')
+
+      const prepared = await harness.call('prepare', { ids: [failedId, okId] })
+      assert.equal(prepared.ok, true)
+
+      await withTestHooks({
+        fsError: fsErrorFor('rm', harness.sessionDirs.get(failedId), 'EACCES'),
+      }, async () => {
+        const deleted = await harness.call('delete', {
+          ids: [failedId, okId],
+          confirmToken: prepared.value.confirmToken,
+          confirmed: true,
+        })
+        assert.equal(deleted.ok, true)
+        assert.equal(deleted.value.sessions.removed, 1)
+        assert.equal(deleted.value.attachments.removed, 1)
+        assert.equal(deleted.value.attachments.skipped, 2)
+        assert.equal(deleted.value.spills.removed, 1)
+        assert.equal(deleted.value.spills.skipped, 1)
+      })
+
+      assert.equal(harness.archived.has(failedId), true)
+      assert.equal(harness.archived.has(okId), false)
+      await access(harness.sessionDirs.get(failedId))
+      await assert.rejects(access(harness.sessionDirs.get(okId)), /ENOENT/)
+      await access(sharedObj)
+      await access(failedObj)
+      await assert.rejects(access(okObj), /ENOENT/)
+      await access(failedSpill)
+      await assert.rejects(access(okSpill), /ENOENT/)
+    } finally {
+      await harness.cleanup()
+    }
+  })
+
+  await t.test('already missing log still cleans checkpoint, spill, and archive record', async () => {
+    const id = nextId()
+    const harness = await makeHarness({
+      id,
+      snapshots: [],
+      skipSessionDirs: [id],
+      projection: true,
+      spillRoot: true,
+    })
+    try {
+      const spillDir = join(harness.spillRoot, spillHashDir(id))
+      await mkdir(spillDir, { recursive: true })
+      await writeFile(join(spillDir, 'leftover.txt'), 'spill')
+
+      const prepared = await harness.call('prepare', { ids: [id] })
+      assert.equal(prepared.ok, true)
+      assert.equal(prepared.value.sessions[0].missing, true)
+      assert.equal(prepared.value.sessions[0].projectionCache.exists, true)
+      assert.equal(prepared.value.spills.length, 1)
+
+      const deleted = await harness.call('delete', {
+        ids: [id],
+        confirmToken: prepared.value.confirmToken,
+        confirmed: true,
+      })
+      assert.equal(deleted.ok, true)
+      assert.equal(deleted.value.sessions.missing, 1)
+      assert.equal(deleted.value.projection.removed, 1)
+      assert.equal(deleted.value.spills.removed, 1)
+      assert.equal(harness.archived.has(id), false)
+      await assert.rejects(access(spillDir), /ENOENT/)
+    } finally {
+      await harness.cleanup()
+    }
+  })
+
+  await t.test('symlink ancestor inside attachment store is refused', async (t) => {
+    const outside = await mkdtemp(join(tmpdir(), 'dsh-link-outside-'))
+    const digest = '9'.repeat(64)
+    const attachmentId = `sha256:${digest}`
+    const harness = await makeHarness({
+      events: [attachmentEvent(attachmentId)],
+    })
+    const objectsRoot = join(harness.home, 'attachments', 'v1', 'objects')
+    await mkdir(objectsRoot, { recursive: true })
+    const link = join(objectsRoot, '99')
+    try {
+      await symlink(outside, link, process.platform === 'win32' ? 'junction' : 'dir')
+    } catch {
+      await harness.cleanup()
+      await rm(outside, { recursive: true, force: true })
+      t.skip('symlink/junction creation is unavailable')
+      return
+    }
+    const target = join(outside, digest)
+    await writeFile(target, 'outside-secret')
+    try {
+      const prepared = await harness.call('prepare', { ids: [harness.id] })
+      const deleted = await harness.call('delete', {
+        ids: [harness.id],
+        confirmToken: prepared.value.confirmToken,
+        confirmed: true,
+      })
+      assert.equal(deleted.ok, true)
+      assert.equal(deleted.value.attachments.removed, 0)
+      assert.equal(deleted.value.errors.some((error) => error.scope === 'attachment' && /symlink or junction/.test(error.message)), true)
+      await access(target)
+    } finally {
+      await harness.cleanup()
+      await rm(outside, { recursive: true, force: true })
+    }
+  })
+
+  await t.test('live cross-process cleanup lock blocks deletion until removed', async () => {
     const harness = await makeHarness()
     const lock = join(harness.home, 'session-cleaner.lock')
     try {
-      const options = { attachments: false, workspaceFiles: false, scanCreated: false, spills: false, conversationFolder: false, imageCache: false }
-      const preview = await harness.call('preview', { ids: [harness.id], options })
-      await writeFile(lock, '')
+      const prepared = await harness.call('prepare', { ids: [harness.id] })
+      await writeFile(lock, JSON.stringify({
+        token: 'foreign-lock',
+        pid: process.ppid,
+        label: 'other-host',
+        startedAt: Date.now(),
+      }))
       const blocked = await harness.call('delete', {
-        ids: [harness.id], options, previewToken: preview.value.previewToken,
-        confirmed: true, files: [], attachments: [],
+        ids: [harness.id],
+        confirmToken: prepared.value.confirmToken,
+        confirmed: true,
       })
       assert.equal(blocked.ok, false)
       assert.equal(blocked.error.code, 'cleanup-locked')
       await access(harness.sessionDir)
-      await rm(lock)
+
+      await rm(lock, { force: true })
       const retried = await harness.call('delete', {
-        ids: [harness.id], options, previewToken: preview.value.previewToken,
-        confirmed: true, files: [], attachments: [],
+        ids: [harness.id],
+        confirmToken: prepared.value.confirmToken,
+        confirmed: true,
       })
       assert.equal(retried.ok, true)
+      await assert.rejects(access(harness.sessionDir), /ENOENT/)
     } finally {
       await harness.cleanup()
     }
   })
 
-  await t.test('a stale incomplete lock is recovered after its grace period', async () => {
+  await t.test('incomplete lock file blocks deletion and stale incomplete lock is recovered', async () => {
     const harness = await makeHarness()
     const lock = join(harness.home, 'session-cleaner.lock')
     try {
-      const options = { attachments: false, workspaceFiles: false, scanCreated: false, spills: false, conversationFolder: false, imageCache: false }
-      const preview = await harness.call('preview', { ids: [harness.id], options })
+      const prepared = await harness.call('prepare', { ids: [harness.id] })
       await writeFile(lock, '')
+      const blocked = await harness.call('delete', {
+        ids: [harness.id],
+        confirmToken: prepared.value.confirmToken,
+        confirmed: true,
+      })
+      assert.equal(blocked.ok, false)
+      assert.equal(blocked.error.code, 'cleanup-locked')
+
       const old = new Date(Date.now() - 60000)
       await utimes(lock, old, old)
       const deleted = await harness.call('delete', {
-        ids: [harness.id], options, previewToken: preview.value.previewToken,
-        confirmed: true, files: [], attachments: [],
+        ids: [harness.id],
+        confirmToken: prepared.value.confirmToken,
+        confirmed: true,
       })
       assert.equal(deleted.ok, true)
       await assert.rejects(access(harness.sessionDir), /ENOENT/)
@@ -1447,65 +911,16 @@ test('session cleaner safety regressions', async (t) => {
     }
   })
 
-  await t.test('a stale same-process lock is taken over', async () => {
+  await t.test('stale same-process lock is taken over and lock release keeps replaced owner', async () => {
     const harness = await makeHarness()
+    const lock = join(harness.home, 'session-cleaner.lock')
     try {
-      const options = { attachments: false, workspaceFiles: false, scanCreated: false, spills: false, conversationFolder: false, imageCache: false }
-      const preview = await harness.call('preview', { ids: [harness.id], options })
-      await writeFile(join(harness.home, 'session-cleaner.lock'), JSON.stringify({
+      const prepared = await harness.call('prepare', { ids: [harness.id] })
+      await writeFile(lock, JSON.stringify({
         token: 'stale-same-process',
         pid: process.pid,
         startedAt: Date.now() - 60000,
       }))
-      const deleted = await harness.call('delete', {
-        ids: [harness.id], options, previewToken: preview.value.previewToken,
-        confirmed: true, files: [], attachments: [],
-      })
-      assert.equal(deleted.ok, true)
-    } finally {
-      await harness.cleanup()
-    }
-  })
-
-  await t.test('startup recovery does not mark a live task interrupted', async () => {
-    const id = nextId()
-    const journal = {
-      version: 1,
-      id: 'live-task',
-      createdAt: Date.now() - 1000,
-      updatedAt: Date.now() - 1000,
-      status: 'running',
-      phase: 'logs',
-      ids: [id],
-      options: {},
-      completedSessions: [],
-      failedSessions: [],
-      pending: [],
-      summary: null,
-      errors: [],
-      warnings: [],
-    }
-    const harness = await makeHarness({
-      id,
-      journal,
-      lock: { token: 'live-lock', pid: process.ppid, startedAt: Date.now() },
-    })
-    try {
-      await new Promise((resolve) => setTimeout(resolve, 200))
-      const latest = await harness.call('journal', {})
-      assert.equal(latest.value.journal.status, 'running')
-      await access(join(harness.home, 'session-cleaner.lock'))
-    } finally {
-      await harness.cleanup()
-    }
-  })
-
-  await t.test('lock release keeps a lock that another owner replaced', async () => {
-    const harness = await makeHarness()
-    const lock = join(harness.home, 'session-cleaner.lock')
-    try {
-      const options = { attachments: false, workspaceFiles: false, scanCreated: false, spills: false, conversationFolder: false, imageCache: false }
-      const preview = await harness.call('preview', { ids: [harness.id], options })
       let replaced = false
       await withTestHooks({
         beforeLockRelease: async ({ path }) => {
@@ -1515,8 +930,9 @@ test('session cleaner safety regressions', async (t) => {
         },
       }, async () => {
         const deleted = await harness.call('delete', {
-          ids: [harness.id], options, previewToken: preview.value.previewToken,
-          confirmed: true, files: [], attachments: [],
+          ids: [harness.id],
+          confirmToken: prepared.value.confirmToken,
+          confirmed: true,
         })
         assert.equal(deleted.ok, true)
       })
@@ -1527,496 +943,149 @@ test('session cleaner safety regressions', async (t) => {
     }
   })
 
-  await t.test('folder index commit preserves a concurrent addition and title update', async () => {
-    const workspacePath = join(tmpdir(), `dsh-index-merge-ws-${Date.now()}-${sequence}`)
-    const id = nextId()
-    const folder = join(workspacePath, 'conversations', 'conversation')
-    await mkdir(join(folder, 'work'), { recursive: true })
-    await writeFile(join(folder, 'work', 'a.py'), 'x')
-    await writeFile(join(folder, 'session.json'), JSON.stringify({ sessionId: id, workspace: workspacePath, folder: 'conversation' }))
-    const indexPath = join(workspacePath, 'conversations', 'index.json')
-    await writeFile(indexPath, JSON.stringify({
-      [id]: { folder: 'conversation' },
-      'session-other': { folder: 'other', title: 'old' },
-    }))
-    const harness = await makeHarness({ id, workspacePath })
-    try {
-      const list = await harness.call('folders', {})
-      const row = list.value.folders.find((entry) => entry.name === 'conversation')
-      let injected = false
-      await withTestHooks({
-        beforeIndexCommit: async ({ indexPath: target }) => {
-          if (injected) return
-          injected = true
-          const current = JSON.parse(await readFile(target, 'utf8'))
-          current['session-new'] = { folder: 'new', title: 'new' }
-          current['session-other'].title = 'fresh'
-          await writeFile(target, JSON.stringify(current))
-        },
-      }, async () => {
-        const removed = await harness.call('folders-delete', {
-          previewToken: list.value.previewToken,
-          confirmed: true,
-          folders: [{ key: row.key, mode: 'all' }],
-        })
-        assert.equal(removed.ok, true)
-      })
-      const after = JSON.parse(await readFile(indexPath, 'utf8'))
-      assert.equal(after[id], undefined)
-      assert.deepEqual(after['session-new'], { folder: 'new', title: 'new' })
-      assert.equal(after['session-other'].title, 'fresh')
-    } finally {
-      await harness.cleanup()
-    }
-  })
-
-  await t.test('session index commit preserves a concurrent addition', async () => {
-    const workspacePath = join(tmpdir(), `dsh-index-id-ws-${Date.now()}-${sequence}`)
-    const id = nextId()
-    const folder = join(workspacePath, 'conversations', 'conversation')
-    await mkdir(join(folder, 'work'), { recursive: true })
-    await writeFile(join(folder, 'work', 'a.py'), 'x')
-    await writeFile(join(folder, 'session.json'), JSON.stringify({ sessionId: id, workspace: workspacePath, folder: 'conversation' }))
-    const indexPath = join(workspacePath, 'conversations', 'index.json')
-    await writeFile(indexPath, JSON.stringify({ [id]: { folder: 'conversation' } }))
-    const harness = await makeHarness({ id, workspacePath })
-    try {
-      const options = { attachments: false, workspaceFiles: false, scanCreated: false, spills: false, conversationFolder: true, imageCache: false }
-      const preview = await harness.call('preview', { ids: [id], options })
-      let injected = false
-      await withTestHooks({
-        beforeIndexCommit: async ({ indexPath: target }) => {
-          if (injected) return
-          injected = true
-          const current = JSON.parse(await readFile(target, 'utf8'))
-          current['session-new'] = { folder: 'new' }
-          await writeFile(target, JSON.stringify(current))
-        },
-      }, async () => {
-        const deleted = await harness.call('delete', {
-          ids: [id], options, previewToken: preview.value.previewToken,
-          confirmed: true, files: [], attachments: [],
-        })
-        assert.equal(deleted.ok, true)
-      })
-      const after = JSON.parse(await readFile(indexPath, 'utf8'))
-      assert.equal(after[id], undefined)
-      assert.deepEqual(after['session-new'], { folder: 'new' })
-    } finally {
-      await harness.cleanup()
-    }
-  })
-
-  await t.test('index commit preserves an external deletion', async () => {
-    const workspacePath = join(tmpdir(), `dsh-index-delete-ws-${Date.now()}-${sequence}`)
-    const id = nextId()
-    const folder = join(workspacePath, 'conversations', 'conversation')
-    await mkdir(join(folder, 'work'), { recursive: true })
-    await writeFile(join(folder, 'work', 'a.py'), 'x')
-    await writeFile(join(folder, 'session.json'), JSON.stringify({ sessionId: id, workspace: workspacePath, folder: 'conversation' }))
-    const indexPath = join(workspacePath, 'conversations', 'index.json')
-    await writeFile(indexPath, JSON.stringify({ [id]: { folder: 'conversation' }, 'session-other': { folder: 'other' } }))
-    const harness = await makeHarness({ id, workspacePath })
-    try {
-      const list = await harness.call('folders', {})
-      const row = list.value.folders.find((entry) => entry.name === 'conversation')
-      let injected = false
-      await withTestHooks({
-        beforeIndexCommit: async ({ indexPath: target }) => {
-          if (injected) return
-          injected = true
-          const current = JSON.parse(await readFile(target, 'utf8'))
-          delete current['session-other']
-          await writeFile(target, JSON.stringify(current))
-        },
-      }, async () => {
-        const removed = await harness.call('folders-delete', {
-          previewToken: list.value.previewToken,
-          confirmed: true,
-          folders: [{ key: row.key, mode: 'all' }],
-        })
-        assert.equal(removed.ok, true)
-      })
-      const after = JSON.parse(await readFile(indexPath, 'utf8'))
-      assert.equal(after[id], undefined)
-      assert.equal(after['session-other'], undefined)
-    } finally {
-      await harness.cleanup()
-    }
-  })
-
-  await t.test('an unreadable log is reported and keeps archive bookkeeping', async () => {
-    const harness = await makeHarness()
-    try {
-      const options = { attachments: false, workspaceFiles: false, scanCreated: false, spills: false, conversationFolder: false, imageCache: false }
-      await withTestHooks({
-        fsError: fsErrorFor('listNames', harness.sessionDir, 'EACCES'),
-      }, async () => {
-        const preview = await harness.call('preview', { ids: [harness.id], options })
-        assert.equal(preview.ok, true)
-        assert.equal(preview.value.sessions[0].missing, false)
-        assert.match(preview.value.sessions[0].logError, /permission denied/)
-        const deleted = await harness.call('delete', {
-          ids: [harness.id], options, previewToken: preview.value.previewToken,
-          confirmed: true, files: [], attachments: [],
-        })
-        assert.equal(deleted.ok, true)
-        assert.equal(deleted.value.sessions.removed, 0)
-        assert.equal(deleted.value.sessions.missing, 0)
-        assert.equal(deleted.value.errors.some((error) => error.scope === 'session-log'), true)
-        assert.equal(harness.archived.has(harness.id), true)
-        await access(harness.sessionDir)
-        const journal = await harness.call('journal', {})
-        assert.equal(journal.value.journal.status, 'partial')
-        assert.equal(journal.value.journal.failedSessions.includes(harness.id), true)
-      })
-    } finally {
-      await harness.cleanup()
-    }
-  })
-
-  await t.test('a failed file deletion is recorded for targeted recovery', async () => {
-    const workspacePath = join(tmpdir(), `dsh-recovery-ws-${Date.now()}-${sequence}`)
-    await mkdir(workspacePath, { recursive: true })
-    const file = join(workspacePath, 'made.txt')
-    await writeFile(file, 'made by session')
-    const harness = await makeHarness({
-      workspacePath,
-      events: [{
-        type: 'tool/call', seq: 0, time: Date.now(),
-        data: { turn: 1, step: 1, callId: 'c1', name: 'write', arguments: JSON.stringify({ file_path: file }) },
-      }],
-    })
-    try {
-      const options = { attachments: false, workspaceFiles: true, scanCreated: false, spills: false, conversationFolder: false, imageCache: false }
-      const preview = await harness.call('preview', { ids: [harness.id], options })
-      assert.equal(preview.value.files[0].selectedByDefault, true)
-      let firstTaskId
-      await withTestHooks({
-        fsError: fsErrorFor('unlink', file, 'EACCES'),
-      }, async () => {
-        const deleted = await harness.call('delete', {
-          ids: [harness.id], options, previewToken: preview.value.previewToken,
-          confirmed: true, files: [file], attachments: [],
-        })
-        firstTaskId = deleted.value.taskId
-        assert.equal(deleted.ok, true)
-        assert.equal(deleted.value.files.removed, 0)
-        assert.equal(deleted.value.errors.some((error) => error.scope === 'file'), true)
-        assert.equal(deleted.value.resources.some((resource) => resource.type === 'file' && resource.status === 'failed'), true)
-        await access(file)
-        await assert.rejects(access(harness.sessionDir), /ENOENT/)
-        const task = await harness.call('journal', { taskId: deleted.value.taskId })
-        assert.equal(task.value.journal.status, 'partial')
-        assert.equal(task.value.journal.resumeIds.includes(harness.id), true)
-      })
-      harness.snapshots.splice(0, harness.snapshots.length)
-      harness.workspace.sessionIds.length = 0
-      await mkdir(harness.sessionDir, { recursive: true })
-      await writeFile(join(harness.sessionDir, 'session.v4.jsonl.zstd'), 'restored')
-      const protectedPreview = await harness.call('preview', { ids: [harness.id], options: { ...options, recoveryMode: true } })
-      assert.equal(protectedPreview.ok, false)
-      assert.equal(protectedPreview.error.code, 'not-archived')
-      await rm(harness.sessionDir, { recursive: true, force: true })
-      const normalPreview = await harness.call('preview', { ids: [harness.id], options })
-      assert.equal(normalPreview.ok, false)
-      assert.equal(normalPreview.error.code, 'not-archived')
-      const recoveryOptions = { ...options, recoveryMode: true }
-      const secondPreview = await harness.call('preview', { ids: [harness.id], options: recoveryOptions })
-      assert.equal(secondPreview.ok, true)
-      const recovered = secondPreview.value.files.find((entry) => entry.path === file)
-      assert.ok(recovered)
-      assert.equal(recovered.recoveredTaskId !== undefined, true)
-      assert.equal(recovered.selectedByDefault, false)
-      const secondDelete = await harness.call('delete', {
-        ids: [harness.id], options: recoveryOptions, previewToken: secondPreview.value.previewToken,
-        confirmed: true, files: [file], attachments: [],
-      })
-      assert.equal(secondDelete.ok, true)
-      assert.equal(secondDelete.value.files.removed, 1)
-      await assert.rejects(access(file), /ENOENT/)
-      const source = await harness.call('journal', { taskId: firstTaskId })
-      assert.equal(source.value.journal.status, 'completed')
-      assert.equal(source.value.journal.resources.some((resource) => resource.status === 'recovered'), true)
-      const noMore = await harness.call('preview', { ids: [harness.id], options: recoveryOptions })
-      assert.equal(noMore.ok, false)
-      assert.equal(noMore.error.code, 'not-archived')
-    } finally {
-      await harness.cleanup()
-    }
-  })
-
-  await t.test('folder cleanup writes a queryable task record', async () => {
-    const workspacePath = join(tmpdir(), `dsh-folder-journal-ws-${Date.now()}-${sequence}`)
-    const id = nextId()
-    const folder = join(workspacePath, 'conversations', 'conversation')
-    await mkdir(join(folder, 'work'), { recursive: true })
-    await mkdir(join(folder, 'out'), { recursive: true })
-    await writeFile(join(folder, 'work', 'a.py'), 'x')
-    await writeFile(join(folder, 'out', 'final.txt'), 'done')
-    await writeFile(join(folder, 'session.json'), JSON.stringify({ sessionId: id, workspace: workspacePath, folder: 'conversation' }))
-    await writeFile(join(workspacePath, 'conversations', 'index.json'), JSON.stringify({ [id]: { folder: 'conversation' } }))
-    const harness = await makeHarness({ id, workspacePath })
-    try {
-      const list = await harness.call('folders', {})
-      const row = list.value.folders.find((entry) => entry.name === 'conversation')
-      const requestId = `test-${Date.now()}`
-      await withTestHooks({
-        fsError: fsErrorFor('rm', folder, 'EACCES'),
-      }, async () => {
-        const partial = await harness.call('folders-delete', {
-          previewToken: list.value.previewToken,
-          confirmed: true,
-          requestId,
-          folders: [{ key: row.key, mode: 'all' }],
-        })
-        assert.equal(partial.ok, true)
-        assert.equal(partial.value.folders.removed, 0)
-        const task = await harness.call('journal', { taskId: partial.value.taskId })
-        assert.equal(task.value.journal.kind, 'folders')
-        assert.equal(task.value.journal.status, 'partial')
-        assert.equal(task.value.journal.folders[0].status, 'failed')
-        const byRequest = await harness.call('journal', { requestId })
-        assert.equal(byRequest.value.journal.id, partial.value.taskId)
-      })
-      await access(folder)
-      const second = await harness.call('folders', {})
-      const secondRow = second.value.folders.find((entry) => entry.name === 'conversation')
-      const completed = await harness.call('folders-delete', {
-        previewToken: second.value.previewToken,
-        confirmed: true,
-        folders: [{ key: secondRow.key, mode: 'all' }],
-      })
-      assert.equal(completed.ok, true)
-      assert.equal(completed.value.folders.removed, 1)
-      await assert.rejects(access(folder), /ENOENT/)
-      const latest = await harness.call('journal', {})
-      assert.equal(latest.value.journal.kind, 'folders')
-      assert.equal(latest.value.journal.status, 'completed')
-      assert.equal(latest.value.tasks.some((task) => task.id === completed.value.taskId), true)
-    } finally {
-      await harness.cleanup()
-    }
-  })
-
-  await t.test('a checkpoint failure is recorded and recoverable after unarchive', async () => {
+  await t.test('checkpoint unlink failure is reported while log deletion proceeds', async () => {
     const harness = await makeHarness({ projection: true })
+    const projPath = join(harness.home, 'storages', 'session_projcache', 'sessions', `${harness.id}.json`)
     try {
-      const options = { attachments: false, workspaceFiles: false, scanCreated: false, spills: false, conversationFolder: false, imageCache: false }
-      const preview = await harness.call('preview', { ids: [harness.id], options })
-      const projectionPath = join(harness.home, 'storages', 'session_projcache', 'sessions', `${harness.id}.json`)
+      const prepared = await harness.call('prepare', { ids: [harness.id] })
       await withTestHooks({
-        fsError: fsErrorFor('unlink', projectionPath, 'EACCES'),
+        fsError: fsErrorFor('unlink', projPath, 'EACCES'),
       }, async () => {
         const deleted = await harness.call('delete', {
-          ids: [harness.id], options, previewToken: preview.value.previewToken,
-          confirmed: true, files: [], attachments: [],
+          ids: [harness.id],
+          confirmToken: prepared.value.confirmToken,
+          confirmed: true,
         })
         assert.equal(deleted.ok, true)
-        assert.equal(deleted.value.errors.some((error) => error.scope === 'projection'), true, JSON.stringify({ errors: deleted.value.errors, projection: deleted.value.projection, warnings: deleted.value.warnings }))
-        assert.equal(harness.archived.has(harness.id), false)
-        await access(projectionPath)
-        const task = await harness.call('journal', { taskId: deleted.value.taskId })
-        assert.equal(task.value.journal.status, 'partial')
-        assert.equal(task.value.journal.resources.some((resource) => resource.type === 'projection' && resource.status === 'failed'), true)
-        assert.equal(task.value.journal.resumeIds.includes(harness.id), true)
+        assert.equal(deleted.value.errors.some((error) => error.scope === 'projection'), true)
+        assert.equal(deleted.value.logs.removed, 1)
+        await access(projPath)
+        await assert.rejects(access(harness.sessionDir), /ENOENT/)
       })
-      const normal = await harness.call('preview', { ids: [harness.id], options })
-      assert.equal(normal.ok, false)
-      assert.equal(normal.error.code, 'not-archived')
-      const recoveryOptions = { ...options, recoveryMode: true }
-      const recovery = await harness.call('preview', { ids: [harness.id], options: recoveryOptions })
-      assert.equal(recovery.ok, true)
-      assert.equal(recovery.value.sessions[0].recoveryOnly, true)
-      const retried = await harness.call('delete', {
-        ids: [harness.id], options: recoveryOptions, previewToken: recovery.value.previewToken,
-        confirmed: true, files: [], attachments: [],
-      })
-      assert.equal(retried.ok, true)
-      await assert.rejects(access(projectionPath), /ENOENT/)
     } finally {
       await harness.cleanup()
     }
   })
 
-  await t.test('an attachment failure keeps its selected Session and is recoverable', async () => {
-    const digest = 'b'.repeat(64)
-    const attachmentId = `sha256:${digest}`
+  await t.test('HTTP method, content-type, unknown op, and auth rejection guards work', async () => {
     const harness = await makeHarness({
-      events: [{
-        type: 'user/message', seq: 0, time: Date.now(),
-        data: {
-          role: 'user',
-          source: { kind: 'user' },
-          content: [{
-            type: 'image',
-            attachment: { attachmentId, mediaType: 'image/png', bytes: 3, width: 1, height: 1, name: 'image.png' },
-          }],
-        },
-      }],
+      requestRejection: (req) => (req.headers['x-reject'] ? 403 : undefined),
     })
-    const object = join(harness.home, 'attachments', 'v1', 'objects', 'bb', digest)
-    await mkdir(join(harness.home, 'attachments', 'v1', 'objects', 'bb'), { recursive: true })
-    await writeFile(object, 'img')
     try {
-      const options = { attachments: true, workspaceFiles: false, scanCreated: false, spills: false, conversationFolder: false, imageCache: false }
-      const preview = await harness.call('preview', { ids: [harness.id], options })
-      assert.deepEqual(preview.value.attachments[0].sessionIds, [harness.id])
-      await withTestHooks({
-        fsError: fsErrorFor('lstat', object, 'EACCES'),
-      }, async () => {
-        const deleted = await harness.call('delete', {
-          ids: [harness.id], options, previewToken: preview.value.previewToken,
-          confirmed: true, files: [], attachments: [attachmentId],
-        })
-        assert.equal(deleted.ok, true)
-        assert.equal(deleted.value.errors.some((error) => error.scope === 'attachment'), true)
-        assert.equal(harness.archived.has(harness.id), false)
-        await access(object)
-        const task = await harness.call('journal', { taskId: deleted.value.taskId })
-        assert.equal(task.value.journal.status, 'partial')
-        const resource = task.value.journal.resources.find((entry) => entry.type === 'attachment')
-        assert.equal(resource.status, 'failed')
-        assert.deepEqual(resource.sessionIds, [harness.id])
-        assert.equal(task.value.journal.resumeIds.includes(harness.id), true)
-      })
-      const recoveryOptions = { ...options, recoveryMode: true }
-      const recovery = await harness.call('preview', { ids: [harness.id], options: recoveryOptions })
-      assert.equal(recovery.ok, true)
-      assert.equal(recovery.value.attachments.length, 1)
-      assert.equal(recovery.value.attachments[0].deletable, true)
-      const retried = await harness.call('delete', {
-        ids: [harness.id], options: recoveryOptions, previewToken: recovery.value.previewToken,
-        confirmed: true, files: [], attachments: [attachmentId],
-      })
-      assert.equal(retried.ok, true)
-      assert.equal(retried.value.attachments.removed, 1)
-      await assert.rejects(access(object), /ENOENT/)
+      const getResp = await harness.rawCall({ method: 'GET' })
+      assert.equal(getResp.statusCode, 405)
+      assert.equal(getResp.json.error.code, 'method-not-allowed')
+
+      const badType = await harness.rawCall({ contentType: 'text/plain' })
+      assert.equal(badType.statusCode, 415)
+      assert.equal(badType.json.error.code, 'unsupported-media-type')
+
+      const rejected = await harness.rawCall({ headers: { 'x-reject': '1' } })
+      assert.equal(rejected.statusCode, 403)
+
+      const unknown = await harness.call('folders')
+      assert.equal(unknown.ok, false)
+      assert.equal(unknown.error.code, 'unknown-op')
     } finally {
       await harness.cleanup()
     }
   })
 
-  await t.test('one attachment records every selected owner', async () => {
-    const firstId = nextId()
-    const secondId = nextId()
-    const digest = 'c'.repeat(64)
-    const attachmentId = `sha256:${digest}`
-    const event = {
-      type: 'user/message', seq: 0, time: Date.now(),
-      data: {
-        role: 'user',
-        source: { kind: 'user' },
-        content: [{ type: 'image', attachment: { attachmentId, mediaType: 'image/png', bytes: 3 } }],
+  await t.test('sidebar context menu shows permanent delete only on archived Sessions', async () => {
+    const code = await readFile(new URL('../client.js', import.meta.url), 'utf8')
+    let loaded
+    const sandbox = {
+      window: {
+        __ModuleLoader__: {
+          load(entry) { loaded = entry },
+        },
+      },
+      console,
+      AbortController,
+      AbortSignal,
+      URL,
+      fetch: async () => ({ status: 200, async json() { return { ok: true, value: {} } } }),
+    }
+    vm.runInNewContext(code, sandbox)
+    assert.equal(loaded.id, 'dsh-session-cleaner-thao712')
+
+    const mod = loaded.factory((specifier) => {
+      if (specifier === 'react') {
+        return {
+          Fragment: Symbol.for('react.fragment'),
+          createElement: (...args) => args,
+          useCallback: (fn) => fn,
+          useEffect: () => {},
+          useMemo: (fn) => fn(),
+          useRef: (v) => ({ current: v }),
+          useState: (v) => [typeof v === 'function' ? v() : v, () => {}],
+        }
+      }
+      throw new Error(`module not found: ${specifier}`)
+    })
+
+    const archivedId = nextId()
+    const activeId = nextId()
+    const runningArchivedId = nextId()
+    let registeredMenu = null
+    const registeredSlots = []
+    const workspacesStore = {
+      getSnapshot() { return { archivedSessionIds: [archivedId, runningArchivedId] } },
+      subscribe() { return () => {} },
+    }
+    const sessionsStore = {
+      getSnapshot() { return { byId: { [runningArchivedId]: { running: true } } } },
+      subscribe() { return () => {} },
+    }
+    const baseCtx = {
+      effect(fn) { fn(); return () => {} },
+      locale: {
+        register() { return () => {} },
+        bind() { return (key) => key },
+        subscribe() { return () => {} },
+      },
+      slots: {
+        inject(name, fn) { fn(); return () => {} },
+        register(meta, component) { registeredSlots.push({ meta, component }); return () => {} },
+      },
+      sessions: { list: sessionsStore },
+      get(name) { return name === 'sessions' ? baseCtx.sessions : undefined },
+      inject(deps, fn) {
+        assert.deepEqual([...deps], ['contextMenus', 'workspaces'])
+        fn({
+          ...baseCtx,
+          contextMenus: {
+            register(def) { registeredMenu = def; return () => {} },
+            notify() {},
+          },
+          workspaces: { list: workspacesStore },
+        })
       },
     }
-    const harness = await makeHarness({
-      id: firstId,
-      snapshots: [
-        { header: { id: firstId, cwd: join(tmpdir(), `dsh-attach-${Date.now()}`), createdAt: Date.now() - 600000 }, revision: 'r1' },
-        { header: { id: secondId, cwd: join(tmpdir(), `dsh-attach-${Date.now()}`), createdAt: Date.now() - 900000 }, revision: 'r2' },
-      ],
-      sessionIds: [firstId, secondId],
-      archivedIds: [firstId, secondId],
-      eventsById: new Map([[firstId, [event]], [secondId, [event]]]),
-    })
-    try {
-      const options = { attachments: true, workspaceFiles: false, scanCreated: false, spills: false, conversationFolder: false, imageCache: false }
-      const preview = await harness.call('preview', { ids: [firstId, secondId], options })
-      assert.equal(preview.ok, true)
-      assert.equal(preview.value.attachments.length, 1)
-      assert.deepEqual([...preview.value.attachments[0].sessionIds].sort(), [firstId, secondId].sort())
-    } finally {
-      await harness.cleanup()
-    }
-  })
 
-  await t.test('an unfinished task survives journal history pruning', async () => {
-    const harness = await makeHarness()
-    const history = join(harness.home, 'session-cleaner-journal-history')
-    await mkdir(history, { recursive: true })
-    const writeTask = async (id, status, updatedAt) => {
-      await writeFile(join(history, `${id}.json`), JSON.stringify({
-        version: 2,
-        id,
-        kind: 'sessions',
-        status,
-        phase: status === 'completed' ? 'done' : 'artifacts',
-        updatedAt,
-        ids: [],
-        resources: [],
-        completedSessions: [],
-        failedSessions: [],
-        pending: [],
-        resumeIds: [],
-      }))
-    }
-    await writeTask('unfinished-partial', 'partial', Date.now() - 60000)
-    await writeTask('unfinished-running', 'running', Date.now() - 50000)
-    await writeTask('unfinished-interrupted', 'interrupted', Date.now() - 40000)
-    for (let index = 0; index < 21; index += 1) {
-      await writeTask(`completed-${String(index).padStart(2, '0')}`, 'completed', Date.now() - 30000 + index)
-    }
-    try {
-      const options = { attachments: false, workspaceFiles: false, scanCreated: false, spills: false, conversationFolder: false, imageCache: false }
-      const preview = await harness.call('preview', { ids: [harness.id], options })
-      const deleted = await harness.call('delete', {
-        ids: [harness.id], options, previewToken: preview.value.previewToken,
-        confirmed: true, files: [], attachments: [],
-      })
-      assert.equal(deleted.ok, true)
-      for (const id of ['unfinished-partial', 'unfinished-running', 'unfinished-interrupted']) {
-        const task = await harness.call('journal', { taskId: id })
-        assert.equal(task.value.journal.id, id)
-      }
-      const files = (await readdir(history)).filter((name) => name.endsWith('.json'))
-      const completed = []
-      for (const name of files) {
-        const record = JSON.parse(await readFile(join(history, name), 'utf8'))
-        if (record.status === 'completed') completed.push(name)
-      }
-      assert.ok(completed.length <= 20)
-      assert.ok(files.includes('unfinished-partial.json'))
-    } finally {
-      await harness.cleanup()
-    }
-  })
+    mod.apply(baseCtx)
+    assert.ok(registeredMenu)
+    assert.equal(registeredMenu.target, 'session')
+    assert.equal(registeredMenu.order, 650)
+    assert.ok(registeredSlots.some((entry) => entry.meta.name === 'settings.section'))
+    assert.ok(registeredSlots.some((entry) => entry.meta.name === 'contextMenu.icon' && entry.meta.key === 'session-cleaner.delete'))
+    assert.ok(registeredSlots.some((entry) => entry.meta.name === 'shell.overlay' && entry.meta.id === 'session-cleaner.quick-delete'))
 
-  await t.test('a live index lock is not taken over after 15 seconds', async () => {
-    const workspacePath = join(tmpdir(), `dsh-index-live-ws-${Date.now()}-${sequence}`)
-    const id = nextId()
-    const folder = join(workspacePath, 'conversations', 'conversation')
-    await mkdir(join(folder, 'work'), { recursive: true })
-    await writeFile(join(folder, 'work', 'a.py'), 'x')
-    await writeFile(join(folder, 'session.json'), JSON.stringify({ sessionId: id, workspace: workspacePath, folder: 'conversation' }))
-    const indexPath = join(workspacePath, 'conversations', 'index.json')
-    await writeFile(indexPath, JSON.stringify({ [id]: { folder: 'conversation' } }))
-    const lock = join(workspacePath, 'conversations', '.index.lock')
-    await writeFile(lock, JSON.stringify({
-      token: 'live-index-owner',
-      pid: process.pid,
-      startedAt: Date.now() - 20000,
-    }))
-    const harness = await makeHarness({ id, workspacePath })
-    try {
-      const list = await harness.call('folders', {})
-      const row = list.value.folders.find((entry) => entry.name === 'conversation')
-      await withTestHooks({ indexLockWaitMs: 150 }, async () => {
-        const removed = await harness.call('folders-delete', {
-          previewToken: list.value.previewToken,
-          confirmed: true,
-          folders: [{ key: row.key, mode: 'all' }],
-        })
-        assert.equal(removed.ok, true)
-        assert.equal(removed.value.folders.removed, 1)
-        assert.equal(removed.value.warnings.some((warning) => /could not be updated safely/.test(warning)), true)
-      })
-      const index = JSON.parse(await readFile(indexPath, 'utf8'))
-      assert.deepEqual(index[id], { folder: 'conversation' })
-      const current = JSON.parse(await readFile(lock, 'utf8'))
-      assert.equal(current.token, 'live-index-owner')
-    } finally {
-      await harness.cleanup()
-    }
+    // Unarchived (white) Session: no delete shortcut
+    assert.deepEqual([...registeredMenu.resolve({ sessionId: activeId, displayTitle: 'Active chat' })], [])
+
+    // Archived (gray) idle Session: danger delete item at footer
+    const archivedItems = registeredMenu.resolve({ sessionId: archivedId, displayTitle: 'Archived chat' })
+    assert.equal(archivedItems.length, 1)
+    assert.equal(archivedItems[0].id, 'delete-permanently')
+    assert.equal(archivedItems[0].danger, true)
+    assert.equal(archivedItems[0].afterContent, true)
+    assert.equal(archivedItems[0].disabled, false)
+    assert.equal(archivedItems[0].icon.key, 'session-cleaner.delete')
+
+    // Archived but still running Session: shown disabled
+    const runningItems = registeredMenu.resolve({ sessionId: runningArchivedId, displayTitle: 'Running archived' })
+    assert.equal(runningItems.length, 1)
+    assert.equal(runningItems[0].disabled, true)
   })
 })

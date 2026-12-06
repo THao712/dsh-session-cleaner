@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Session Cleanup",
-    "description": "Preview and permanently delete archived Sessions, their per-conversation folders, attachment references, and workspace files."
+    "description": "Quickly delete archived conversations from the sidebar “…” menu or batch-clean them in Settings (removing logs, checkpoints, exclusive attachments, and spill caches) while keeping all workspace deliverables untouched."
   }
 }

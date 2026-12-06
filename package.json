@@ -1,8 +1,8 @@
 {
   "name": "dsh-session-cleaner-thao712",
-  "version": "1.10.0",
+  "version": "2.0.0",
   "type": "module",
-  "description": "Preview and permanently delete archived DeepSeek Harness Sessions, per-conversation folders, attachments, workspace files, and orphan conversation folders.",
+  "description": "Permanently delete archived DeepSeek Harness conversations (logs, checkpoints, exclusive attachments, spill caches) while keeping all workspace deliverables untouched.",
   "license": "MIT",
   "repository": {
     "type": "git",
@@ -17,9 +17,7 @@
     "dsh",
     "plugin",
     "session-cleanup",
-    "session-archive",
-    "conversation-folder",
-    "orphan-cleanup",
+    "delete-chat",
     "session"
   ],
   "engines": {
@@ -43,8 +41,6 @@
     "cordis.patch.yml",
     "locale/*.json",
     "icon.svg",
-    "screenshots.json",
-    "docs/screenshots",
     "README.md",
     "LICENSE"
   ],
@@ -56,7 +52,10 @@
       "platform": "web",
       "immediately": true,
       "inject": [
-        "@deepseek-ai/dsh-client-ui-settings"
+        "@deepseek-ai/dsh-client-ui-settings",
+        "@deepseek-ai/dsh-client-ui-context-menu",
+        "@deepseek-ai/dsh-client-ui-workspace",
+        "@deepseek-ai/dsh-client-ui-layout"
       ]
     }
   }

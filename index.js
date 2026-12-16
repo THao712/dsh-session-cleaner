@@ -31,6 +31,13 @@ import {
   writeFile,
 } from 'node:fs/promises'
 
+import {
+  extractWorktreeCreations,
+  extractWorktreeReferences,
+  inspectWorktrees,
+  removeWorktreeEntry,
+} from './lib/worktrees.js'
+
 /** Cordis function-plugin name. */
 export const name = 'session-cleaner'
 
@@ -50,8 +57,8 @@ const ROUTE_PATH = '/dsh-session-cleaner/api'
 const MAX_BODY_BYTES = 1024 * 1024
 const MAX_SESSIONS_PER_REQUEST = 200
 const MAX_REFERENCE_SESSIONS = 400
-const ATTACHMENT_CACHE_TTL_MS = 5 * 60 * 1000
-const MAX_ATTACHMENT_CACHE = 200
+const SCAN_CACHE_TTL_MS = 5 * 60 * 1000
+const MAX_SCAN_CACHE = 200
 const PLAN_TOKEN_TTL_MS = 15 * 60 * 1000
 const MAX_PLAN_TOKENS = 50
 const PAGE_EVENTS = 500
@@ -61,6 +68,20 @@ const PENDING_FILE = 'session-cleaner-pending.json'
 const LOCK_FILE = 'session-cleaner.lock'
 const LOCK_INCOMPLETE_STALE_MS = 30000
 const LOCK_RETRY_DELAY_MS = 100
+const REWIND_DIR_NAME = 'rewind-snapshots'
+const LEGACY_JOURNAL_FILE = 'session-cleaner-journal.json'
+const LEGACY_JOURNAL_HISTORY_DIR = 'session-cleaner-journal-history'
+const STALE_TEMP_PREFIX_RE = /^dsh-(?:spill|workspace-changes|subprocess|subprocess-launch|acl-skill)-[A-Za-z0-9_-]{6,}$/
+const DEFAULT_STALE_TEMP_AGE_MS = 24 * 60 * 60 * 1000
+const ORPHAN_CATEGORIES = [
+  'orphanSubagents',
+  'orphanCheckpoints',
+  'orphanRewindSnapshots',
+  'orphanAttachments',
+  'requestImageCache',
+  'staleTempDirs',
+  'legacyJournals',
+]
 
 /* ------------------------------------------------------------------------- *
  * Test-only seam & small filesystem helpers
@@ -223,6 +244,84 @@ async function hasSymlinkAncestor(path, boundary) {
     current = parent
   }
   return false
+}
+
+const worktreeHelpers = {
+  pathKey,
+  samePath,
+  isInside,
+  lstatSafe,
+  sizeOfDirectory,
+  hasSymlinkAncestor,
+}
+
+async function isSqlitePersistence(ctx) {
+  const ctorName = ctx?.sessionPersistence?.constructor?.name
+  if (ctorName === 'SqliteSessionPersistence') return true
+  if (ctorName === 'JsonlSessionPersistence') return false
+  const dbPath = join(persistenceRoot(ctx), '.segments', 'sessions.sqlite')
+  const info = await lstatSafe(dbPath)
+  return info !== undefined && info.isFile() && !info.isSymbolicLink()
+}
+
+async function assertJsonlPersistence(ctx) {
+  if (await isSqlitePersistence(ctx)) {
+    throw new HttpError(
+      409,
+      'sqlite-backend-unsupported',
+      'This Harness profile uses SQLite session persistence (.segments/sessions.sqlite), which Session Cleanup does not yet support.',
+    )
+  }
+}
+
+/**
+ * Collect descendant Sessions whose `header.origin === 'subagent'`.
+ * Manual user forks (`origin !== 'subagent'`) are never cascaded.
+ */
+function collectSubagentDescendants(rootIds, snapshots) {
+  const childrenByParent = new Map()
+  const snapshotBySubagentId = new Map()
+  for (const snapshot of snapshots) {
+    const header = snapshot?.header
+    if (header?.origin !== 'subagent') continue
+    if (!isSafeSessionId(header.id) || typeof header.parentSession !== 'string') continue
+    let list = childrenByParent.get(header.parentSession)
+    if (list === undefined) {
+      list = []
+      childrenByParent.set(header.parentSession, list)
+    }
+    list.push(snapshot)
+    snapshotBySubagentId.set(header.id, snapshot)
+  }
+
+  const subagentIds = []
+  const rootParentBySubagent = new Map()
+  const subagentsByParent = new Map()
+  const seen = new Set(rootIds)
+  const queue = []
+
+  for (const rootId of rootIds) {
+    subagentsByParent.set(rootId, [])
+    queue.push(rootId)
+  }
+
+  while (queue.length > 0) {
+    const parentId = queue.shift()
+    const rootParent = subagentsByParent.has(parentId) ? parentId : rootParentBySubagent.get(parentId)
+    const children = childrenByParent.get(parentId)
+    if (children === undefined || rootParent === undefined) continue
+    for (const child of children) {
+      const childId = child.header.id
+      if (seen.has(childId)) continue
+      seen.add(childId)
+      subagentIds.push(childId)
+      rootParentBySubagent.set(childId, rootParent)
+      subagentsByParent.get(rootParent).push(childId)
+      queue.push(childId)
+    }
+  }
+
+  return { subagentIds, rootParentBySubagent, subagentsByParent, snapshotBySubagentId }
 }
 
 /**
@@ -441,12 +540,15 @@ async function scanLogDirectory(directory) {
 }
 
 /* ------------------------------------------------------------------------- *
- * Attachment reference extraction & LRU cache
+ * Session event scan & LRU cache (attachments + worktrees)
  * ------------------------------------------------------------------------- */
 
 async function readEvents(ctx, id) {
   const handle = await ctx.sessionPersistence.open(id, 'read')
   try {
+    const inheritedEventCount = typeof handle.inheritedEventCount === 'number' && handle.inheritedEventCount >= 0
+      ? handle.inheritedEventCount
+      : 0
     const events = []
     let offset = 0
     while (events.length < MAX_EVENTS_PER_SESSION) {
@@ -459,6 +561,7 @@ async function readEvents(ctx, id) {
     return {
       events,
       truncated: events.length >= MAX_EVENTS_PER_SESSION,
+      inheritedEventCount,
     }
   } finally {
     try {
@@ -503,46 +606,56 @@ function extractAttachments(events) {
   return found
 }
 
-const attachmentCache = new Map()
+function extractEventArtifacts(events, inheritedEventCount = 0) {
+  return {
+    attachments: extractAttachments(events),
+    worktreeCreations: extractWorktreeCreations(events, inheritedEventCount),
+    worktreeRefs: extractWorktreeReferences(events),
+  }
+}
 
-function cachedAttachments(id, revision) {
-  const entry = attachmentCache.get(id)
+const sessionScanCache = new Map()
+
+function cachedSessionScan(id, revision) {
+  const entry = sessionScanCache.get(id)
   if (entry === undefined) return undefined
   if (entry.revision !== revision) return undefined
-  if (Date.now() - entry.time > ATTACHMENT_CACHE_TTL_MS) {
-    attachmentCache.delete(id)
+  if (Date.now() - entry.time > SCAN_CACHE_TTL_MS) {
+    sessionScanCache.delete(id)
     return undefined
   }
-  attachmentCache.delete(id)
-  attachmentCache.set(id, entry)
+  sessionScanCache.delete(id)
+  sessionScanCache.set(id, entry)
   return entry.result
 }
 
-function rememberAttachments(id, revision, result) {
+function rememberSessionScan(id, revision, result) {
   if (typeof revision !== 'string' && typeof revision !== 'number') return
-  attachmentCache.delete(id)
-  while (attachmentCache.size >= MAX_ATTACHMENT_CACHE) {
-    const oldest = attachmentCache.keys().next().value
+  sessionScanCache.delete(id)
+  while (sessionScanCache.size >= MAX_SCAN_CACHE) {
+    const oldest = sessionScanCache.keys().next().value
     if (oldest === undefined) break
-    attachmentCache.delete(oldest)
+    sessionScanCache.delete(oldest)
   }
-  attachmentCache.set(id, { revision, result, time: Date.now() })
+  sessionScanCache.set(id, { revision, result, time: Date.now() })
 }
 
-async function attachmentsFor(ctx, id, revision) {
-  const cached = cachedAttachments(id, revision)
+async function scanSessionEvents(ctx, id, revision) {
+  const cached = cachedSessionScan(id, revision)
   if (cached !== undefined) return cached
   const read = await readEvents(ctx, id)
+  const extracted = extractEventArtifacts(read.events, read.inheritedEventCount)
   const result = {
-    attachments: extractAttachments(read.events),
+    ...extracted,
     truncated: read.truncated,
   }
-  rememberAttachments(id, revision, result)
+  rememberSessionScan(id, revision, result)
   return result
 }
 
-async function indexRemainingAttachments(ctx, snapshots, warnings) {
+async function indexRemainingSessions(ctx, snapshots, warnings, options = {}) {
   const referenced = new Map()
+  const worktreeRefs = new Set()
   let unreadable = false
   let index = 0
   const workers = Array.from({ length: Math.min(4, snapshots.length) }, async () => {
@@ -557,18 +670,19 @@ async function indexRemainingAttachments(ctx, snapshots, warnings) {
           if (events.length >= MAX_EVENTS_PER_SESSION) {
             throw new Error(`live event log reaches the ${MAX_EVENTS_PER_SESSION}-event scan limit`)
           }
-          result = { attachments: extractAttachments(events), truncated: false }
+          const inherited = typeof live.inheritedEventCount === 'number' ? live.inheritedEventCount : 0
+          result = { ...extractEventArtifacts(events, inherited), truncated: false }
         } else {
-          result = await attachmentsFor(ctx, current.header.id, current.revision)
+          result = await scanSessionEvents(ctx, current.header.id, current.revision)
         }
       } catch (error) {
         unreadable = true
-        warnings.push(`Session ${current.header.id}: its event log could not be read (${formatError(error)}); attachments cannot be proven unreferenced and will be kept.`)
+        warnings.push(`Session ${current.header.id}: its event log could not be read (${formatError(error)}); ${options.reason ?? 'referenced artifacts cannot be proven unreferenced and will be kept.'}`)
         continue
       }
       if (result.truncated === true) {
         unreadable = true
-        warnings.push(`Session ${current.header.id}: its event log exceeds ${MAX_EVENTS_PER_SESSION} events; attachments cannot be proven unreferenced and will be kept.`)
+        warnings.push(`Session ${current.header.id}: its event log exceeds ${MAX_EVENTS_PER_SESSION} events; ${options.reason ?? 'referenced artifacts cannot be proven unreferenced and will be kept.'}`)
         continue
       }
       for (const attachmentId of result.attachments.keys()) {
@@ -576,10 +690,13 @@ async function indexRemainingAttachments(ctx, snapshots, warnings) {
         if (users === undefined) referenced.set(attachmentId, new Set([current.header.id]))
         else users.add(current.header.id)
       }
+      for (const wtPath of result.worktreeRefs) {
+        worktreeRefs.add(wtPath)
+      }
     }
   })
   await Promise.all(workers)
-  return { referenced, unreadable }
+  return { referenced, worktreeRefs, unreadable }
 }
 
 /* ------------------------------------------------------------------------- *
@@ -874,6 +991,43 @@ async function removeAttachment(attachment) {
     }
   }
   return { removed, bytes }
+}
+
+function rewindSnapshotsRoot() {
+  return join(homeDirectory(), REWIND_DIR_NAME)
+}
+
+async function inspectRewindSnapshot(id) {
+  if (!isSafeSessionId(id)) return undefined
+  const root = rewindSnapshotsRoot()
+  const directory = join(root, id)
+  const info = await lstatSafe(directory)
+  if (info === undefined) return undefined
+  if (info.isSymbolicLink() || await hasSymlinkAncestor(directory, root)) {
+    return { id, root, directory, bytes: 0, symlink: true }
+  }
+  if (!info.isDirectory()) return undefined
+  return { id, root, directory, bytes: await sizeOfDirectory(directory), symlink: false }
+}
+
+async function removeRewindSnapshot(entry) {
+  if (!isSafeSessionId(entry.id) || !samePath(dirname(entry.directory), entry.root)) {
+    throw new Error('refusing to delete a rewind snapshot directory outside the snapshot root')
+  }
+  if (entry.symlink === true || await hasSymlinkAncestor(entry.directory, entry.root)) {
+    throw new Error('refusing to delete a rewind snapshot reached through a symlink or junction')
+  }
+  const info = await lstatSafe(entry.directory)
+  if (info === undefined) return { removed: false, bytes: 0, reason: 'missing' }
+  if (info.isSymbolicLink() || !info.isDirectory()) {
+    throw new Error('refusing to delete a rewind snapshot entry that is not a real directory')
+  }
+  const bytes = await sizeOfDirectory(entry.directory)
+  if (typeof entry.bytes === 'number' && bytes !== entry.bytes) {
+    return { removed: false, bytes: 0, reason: 'changed' }
+  }
+  await rm(entry.directory, { recursive: true, force: false, maxRetries: 3 })
+  return { removed: true, bytes }
 }
 
 /* ------------------------------------------------------------------------- *
@@ -1196,10 +1350,15 @@ function withDeletionLock(task) {
  * Plan tokens (single-use confirmation binding)
  * ------------------------------------------------------------------------- */
 
-const planTokens = new Map()
+function createTokenStore() {
+  return new Map()
+}
 
-function planFingerprint(plan) {
-  const sessions = (plan.sessions || [])
+const planTokens = createTokenStore()
+const orphanPlanTokens = createTokenStore()
+
+function sessionEntriesFingerprint(list) {
+  return (list || [])
     .map((session) => [
       session.id,
       session.revision ?? null,
@@ -1209,47 +1368,71 @@ function planFingerprint(plan) {
       session.projectionCache?.bytes ?? 0,
     ])
     .sort((left, right) => String(left[0]).localeCompare(String(right[0])))
+}
+
+function planFingerprint(plan) {
+  const sessions = sessionEntriesFingerprint(plan.sessions)
+  const subagents = sessionEntriesFingerprint(plan.subagents)
   const attachments = (plan.attachments || [])
     .map((attachment) => [attachment.id, attachment.deletable === true, attachment.bytes ?? 0])
     .sort((left, right) => String(left[0]).localeCompare(String(right[0])))
   const spills = (plan.spills || [])
     .map((spill) => [spill.directory, spill.bytes ?? 0])
     .sort((left, right) => String(left[0]).localeCompare(String(right[0])))
-  return JSON.stringify({ sessions, attachments, spills })
+  const rewindSnapshots = (plan.rewindSnapshots || [])
+    .map((item) => [item.directory, item.bytes ?? 0])
+    .sort((left, right) => String(left[0]).localeCompare(String(right[0])))
+  const worktrees = (plan.worktrees || [])
+    .map((wt) => [
+      wt.path,
+      wt.status,
+      wt.bytes ?? 0,
+      wt.branch ?? null,
+      wt.branchDeletableByDefault === true,
+      wt.branchRequiresForce === true,
+    ])
+    .sort((left, right) => String(left[0]).localeCompare(String(right[0])))
+  return JSON.stringify({ sessions, subagents, attachments, spills, rewindSnapshots, worktrees })
 }
 
-function prunePlanTokens() {
+function pruneTokens(store) {
   const now = Date.now()
-  for (const [token, record] of planTokens) {
-    if (record.expiresAt <= now) planTokens.delete(token)
+  for (const [token, record] of store) {
+    if (record.expiresAt <= now) store.delete(token)
   }
-  while (planTokens.size > MAX_PLAN_TOKENS) {
-    const oldest = planTokens.keys().next().value
+  while (store.size > MAX_PLAN_TOKENS) {
+    const oldest = store.keys().next().value
     if (oldest === undefined) break
-    planTokens.delete(oldest)
+    store.delete(oldest)
   }
 }
 
-function rememberPlan(ids, plan) {
-  prunePlanTokens()
+function issueToken(store, data) {
+  pruneTokens(store)
   const token = randomBytes(24).toString('base64url')
-  planTokens.set(token, {
-    ids: [...new Set(ids)].sort(),
-    fingerprint: planFingerprint(plan),
+  store.set(token, {
+    ...data,
     expiresAt: Date.now() + PLAN_TOKEN_TTL_MS,
     state: 'ready',
     started: false,
   })
-  prunePlanTokens()
+  pruneTokens(store)
   return token
 }
 
-function claimPlanToken(token) {
+function rememberPlan(ids, plan) {
+  return issueToken(planTokens, {
+    ids: [...new Set(ids)].sort(),
+    fingerprint: planFingerprint(plan),
+  })
+}
+
+function claimToken(store, token) {
   if (typeof token !== 'string' || token.length === 0) return undefined
-  const record = planTokens.get(token)
+  const record = store.get(token)
   if (record === undefined) return undefined
   if (record.expiresAt <= Date.now()) {
-    planTokens.delete(token)
+    store.delete(token)
     return undefined
   }
   if (record.state === 'running') {
@@ -1278,6 +1461,14 @@ function completePlanToken(record) {
  * ------------------------------------------------------------------------- */
 
 async function listArchived(ctx) {
+  if (await isSqlitePersistence(ctx)) {
+    return {
+      sessions: [],
+      pendingIds: [],
+      totalBytes: 0,
+      unsupportedBackend: 'sqlite',
+    }
+  }
   const registry = ctx.workspaceRegistry
   const pending = new Set(await readPendingIds())
   const archivedIds = [...registry.archivedSessionIds]
@@ -1285,6 +1476,7 @@ async function listArchived(ctx) {
     .filter((id) => !pending.has(id))
   const snapshots = await ctx.sessionPersistence.list()
   const snapshotById = new Map(snapshots.map((snapshot) => [snapshot.header.id, snapshot]))
+  const { subagentsByParent } = collectSubagentDescendants(archivedIds, snapshots)
   const workspaceBySession = new Map()
   for (const workspace of registry.list()) {
     for (const sessionId of workspace.sessionIds) workspaceBySession.set(sessionId, workspace)
@@ -1303,12 +1495,16 @@ async function listArchived(ctx) {
   const sessions = archivedIds.map((id) => {
     const snapshot = snapshotById.get(id)
     const workspace = workspaceBySession.get(id)
+    const childSubIds = subagentsByParent.get(id) ?? []
+    const subagentBytes = childSubIds.reduce((sum, subId) => sum + (snapshotById.get(subId)?.sizeBytes || 0), 0)
     return {
       id,
       title: titles.get(id) ?? undefined,
       cwd: snapshot?.header.cwd,
       createdAt: snapshot?.header.createdAt ?? 0,
       sizeBytes: snapshot?.sizeBytes ?? 0,
+      subagentCount: childSubIds.length,
+      subagentBytes,
       eventCount: snapshot?.eventCount ?? 0,
       live: isAgentRunning(ctx, id),
       open: isSessionOpen(ctx, id),
@@ -1323,11 +1519,177 @@ async function listArchived(ctx) {
   return {
     sessions,
     pendingIds: [...pending],
-    totalBytes: sessions.reduce((sum, session) => sum + (session.sizeBytes || 0), 0),
+    totalBytes: sessions.reduce((sum, session) => sum + (session.sizeBytes || 0) + (session.subagentBytes || 0), 0),
   }
 }
 
+async function inspectTargetSessionArtifact(ctx, root, id, snapshot, title, warnings, collector) {
+  const cachePath = projectionCachePath(id)
+  const cacheSize = await sizeOfFile(cachePath)
+
+  const entry = {
+    id,
+    title,
+    cwd: snapshot?.header.cwd,
+    revision: snapshot?.revision,
+    open: isSessionOpen(ctx, id),
+    missing: snapshot === undefined,
+    logDir: undefined,
+    logBytes: 0,
+    logManifestHash: null,
+    logMissing: snapshot === undefined,
+    logError: undefined,
+    projectionCache: { path: cachePath, exists: cacheSize > 0, bytes: cacheSize },
+    readError: undefined,
+  }
+
+  let logBytes = 0
+  if (snapshot !== undefined) {
+    const logResult = await resolveSessionDirectoryResult(root, snapshot.header, id)
+    if (logResult.directory !== undefined) {
+      entry.logDir = logResult.directory
+      const logStats = await scanLogDirectory(logResult.directory)
+      entry.logBytes = logStats.bytes
+      entry.logManifestHash = logStats.manifestHash
+      logBytes = logStats.bytes
+      if (logStats.complete !== true) {
+        warnings.push(`Session ${id}: log size could not be fully read (${logStats.errors[0] ?? 'scan incomplete'}).`)
+      }
+    } else if (logResult.error !== undefined) {
+      entry.logError = `cannot inspect the log directory: ${describeFsError(logResult.error)}`
+      warnings.push(`Session ${id}: ${entry.logError}; its archive and checkpoint records will be kept.`)
+    } else {
+      entry.logMissing = true
+    }
+
+    try {
+      const scan = await scanSessionEvents(ctx, id, snapshot.revision)
+      if (scan.truncated === true) {
+        collector.unreadable.add(id)
+        entry.readError = `event log exceeds ${MAX_EVENTS_PER_SESSION} events`
+        warnings.push(`Session ${id}: ${entry.readError}; attachments will be kept to avoid deleting a shared object.`)
+      } else {
+        for (const attachment of scan.attachments.values()) {
+          if (!collector.attachments.has(attachment.id)) collector.attachments.set(attachment.id, attachment)
+          if (collector.attachmentOwners !== undefined) collector.attachmentOwners.add(attachment.id)
+        }
+        for (const wt of scan.worktreeCreations) {
+          if (wt.owned === true && collector.ownedWorktrees !== undefined) {
+            collector.ownedWorktrees.push({ sessionId: id, ...wt })
+          }
+        }
+        const live = ctx.sessions.get(id)
+        if (live !== undefined && typeof live.snapshotEvents === 'function') {
+          const liveInherited = typeof live.inheritedEventCount === 'number' ? live.inheritedEventCount : 0
+          const liveArtifacts = extractEventArtifacts(live.snapshotEvents(), liveInherited)
+          for (const attachment of liveArtifacts.attachments.values()) {
+            if (!collector.attachments.has(attachment.id)) collector.attachments.set(attachment.id, attachment)
+            if (collector.attachmentOwners !== undefined) collector.attachmentOwners.add(attachment.id)
+          }
+          for (const wt of liveArtifacts.worktreeCreations) {
+            if (wt.owned === true && collector.ownedWorktrees !== undefined) {
+              collector.ownedWorktrees.push({ sessionId: id, ...wt })
+            }
+          }
+        }
+      }
+    } catch (error) {
+      collector.unreadable.add(id)
+      entry.readError = formatError(error)
+      warnings.push(`Session ${id}: event log could not be read (${entry.readError}); attachments will be kept.`)
+    }
+  }
+
+  let rewindBytes = 0
+  const rewindEntry = await inspectRewindSnapshot(id)
+  if (rewindEntry !== undefined) {
+    if (rewindEntry.symlink === true) {
+      warnings.push(`Rewind snapshot ${id}: directory crosses a symlink or junction; kept.`)
+    } else if (collector.rewindSnapshots !== undefined) {
+      collector.rewindSnapshots.push(rewindEntry)
+      rewindBytes = rewindEntry.bytes
+    }
+  }
+
+  return { entry, logBytes, projectionBytes: cacheSize, rewindBytes }
+}
+
+function collectSurvivingWorktreePaths(ctx, remainingSnapshots, excludedSet, indexedWorktreeRefs) {
+  const paths = new Set()
+  const addPath = (value) => {
+    if (typeof value === 'string' && value.length > 0 && !/[\0\r\n]/.test(value)) paths.add(resolve(value))
+  }
+  for (const snapshot of remainingSnapshots) addPath(snapshot.header?.cwd)
+  for (const wtPath of indexedWorktreeRefs) addPath(wtPath)
+  try {
+    const workingDirService = typeof ctx.get === 'function' ? ctx.get('workingDirectory') : undefined
+    const seenLive = new Set()
+    for (const snapshot of remainingSnapshots) {
+      const live = ctx.sessions.get(snapshot.header.id)
+      if (live === undefined) continue
+      seenLive.add(snapshot.header.id)
+      addPath(workingDirService?.get?.(live))
+    }
+    if (typeof ctx.sessions?.values === 'function') {
+      for (const live of ctx.sessions.values()) {
+        if (live?.id && !excludedSet.has(live.id) && !seenLive.has(live.id)) {
+          addPath(workingDirService?.get?.(live))
+        }
+      }
+    }
+  } catch {
+    /* optional workingDirectory service unavailable */
+  }
+  return paths
+}
+
+async function resolveAttachmentsWithRemaining(ctx, attachments, remaining, excludedSet, unreadableSelected, collectorWarnings) {
+  let remainingUnreadable = false
+  let referenced = new Map()
+  let worktreeRefs = new Set()
+  const needEventsScan = attachments.size > 0 || remaining.needWorktreeRefs === true
+
+  if (needEventsScan) {
+    if (remaining.snapshots.length > MAX_REFERENCE_SESSIONS) {
+      remainingUnreadable = true
+      collectorWarnings.push(`There are more than ${MAX_REFERENCE_SESSIONS} remaining Sessions; shared artifacts cannot be fully verified and will be kept.`)
+    } else {
+      const indexed = await indexRemainingSessions(ctx, remaining.snapshots, collectorWarnings, {
+        reason: 'referenced artifacts cannot be proven unreferenced and will be kept.',
+      })
+      remainingUnreadable = indexed.unreadable
+      referenced = indexed.referenced
+      worktreeRefs = indexed.worktreeRefs
+    }
+  }
+
+  const attachmentList = []
+  for (const attachment of attachments.values()) {
+    const users = referenced.get(attachment.id)
+    const sharedWith = users === undefined ? [] : [...users].filter((id) => !excludedSet.has(id))
+    const recognized = /^sha256:[0-9a-f]{64}$/i.test(attachment.id)
+    const deletable = recognized && !remainingUnreadable && sharedWith.length === 0 && unreadableSelected.size === 0
+    let reasonCode
+    if (!recognized) reasonCode = 'unrecognised'
+    else if (unreadableSelected.size > 0) reasonCode = 'unreadable-selected'
+    else if (remainingUnreadable) reasonCode = 'unreadable-remaining'
+    else if (sharedWith.length > 0) reasonCode = 'shared'
+    attachmentList.push({
+      id: attachment.id,
+      kind: attachment.kind,
+      name: attachment.name,
+      bytes: attachment.bytes,
+      deletable,
+      reasonCode,
+      sharedWith,
+    })
+  }
+
+  return { attachmentList, remainingUnreadable, worktreeRefs }
+}
+
 async function buildPlan(ctx, ids) {
+  await assertJsonlPersistence(ctx)
   if (!Array.isArray(ids) || ids.length === 0) {
     throw new HttpError(400, 'no-sessions', 'Select at least one archived Session.')
   }
@@ -1355,6 +1717,13 @@ async function buildPlan(ctx, ids) {
 
   const snapshots = await ctx.sessionPersistence.list()
   const snapshotById = new Map(snapshots.map((snapshot) => [snapshot.header.id, snapshot]))
+  const { subagentIds, rootParentBySubagent } = collectSubagentDescendants(unique, snapshots)
+  for (const subId of subagentIds) {
+    if (isAgentRunning(ctx, subId)) {
+      throw new HttpError(409, 'session-live', `Subagent Session ${subId} is still running; stop it before deleting.`)
+    }
+  }
+
   let titles = new Map()
   try {
     const results = await ctx.sessionQuery.readTitleSnapshots(unique)
@@ -1369,135 +1738,192 @@ async function buildPlan(ctx, ids) {
 
   const root = persistenceRoot(ctx)
   const sessions = []
-  const attachments = new Map()
+  const subagents = []
   const warnings = []
-  const unreadable = new Set()
+  const collector = {
+    attachments: new Map(),
+    unreadable: new Set(),
+    ownedWorktrees: [],
+    rewindSnapshots: [],
+  }
   let sessionBytes = 0
+  let subagentBytes = 0
   let projectionBytes = 0
+  let rewindBytes = 0
 
   for (const id of unique) {
-    const snapshot = snapshotById.get(id)
-    const cachePath = projectionCachePath(id)
-    const cacheSize = await sizeOfFile(cachePath)
-    projectionBytes += cacheSize
-
-    const entry = {
+    const inspected = await inspectTargetSessionArtifact(
+      ctx,
+      root,
       id,
-      title: titles.get(id) ?? undefined,
-      cwd: snapshot?.header.cwd,
-      revision: snapshot?.revision,
-      open: isSessionOpen(ctx, id),
-      missing: snapshot === undefined,
-      logDir: undefined,
-      logBytes: 0,
-      logManifestHash: null,
-      logMissing: snapshot === undefined,
-      logError: undefined,
-      projectionCache: { path: cachePath, exists: cacheSize > 0, bytes: cacheSize },
-      readError: undefined,
-    }
-
-    if (snapshot !== undefined) {
-      const logResult = await resolveSessionDirectoryResult(root, snapshot.header, id)
-      if (logResult.directory !== undefined) {
-        entry.logDir = logResult.directory
-        const logStats = await scanLogDirectory(logResult.directory)
-        entry.logBytes = logStats.bytes
-        entry.logManifestHash = logStats.manifestHash
-        sessionBytes += logStats.bytes
-        if (logStats.complete !== true) {
-          warnings.push(`Session ${id}: log size could not be fully read (${logStats.errors[0] ?? 'scan incomplete'}).`)
-        }
-      } else if (logResult.error !== undefined) {
-        entry.logError = `cannot inspect the log directory: ${describeFsError(logResult.error)}`
-        warnings.push(`Session ${id}: ${entry.logError}; its archive and checkpoint records will be kept.`)
-      } else {
-        entry.logMissing = true
-      }
-
-      try {
-        const read = await attachmentsFor(ctx, id, snapshot.revision)
-        if (read.truncated === true) {
-          unreadable.add(id)
-          entry.readError = `event log exceeds ${MAX_EVENTS_PER_SESSION} events`
-          warnings.push(`Session ${id}: ${entry.readError}; attachments will be kept to avoid deleting a shared object.`)
-        } else {
-          for (const attachment of read.attachments.values()) {
-            if (!attachments.has(attachment.id)) attachments.set(attachment.id, attachment)
-          }
-          const live = ctx.sessions.get(id)
-          if (live !== undefined && typeof live.snapshotEvents === 'function') {
-            for (const attachment of extractAttachments(live.snapshotEvents()).values()) {
-              if (!attachments.has(attachment.id)) attachments.set(attachment.id, attachment)
-            }
-          }
-        }
-      } catch (error) {
-        unreadable.add(id)
-        entry.readError = formatError(error)
-        warnings.push(`Session ${id}: event log could not be read (${entry.readError}); attachments will be kept.`)
-      }
-    }
-
-    sessions.push(entry)
+      snapshotById.get(id),
+      titles.get(id) ?? undefined,
+      warnings,
+      collector,
+    )
+    sessions.push(inspected.entry)
+    sessionBytes += inspected.logBytes
+    projectionBytes += inspected.projectionBytes
+    rewindBytes += inspected.rewindBytes
   }
 
-  const spills = await findSpillDirectories(ctx, unique)
+  for (const subId of subagentIds) {
+    const inspected = await inspectTargetSessionArtifact(
+      ctx,
+      root,
+      subId,
+      snapshotById.get(subId),
+      undefined,
+      warnings,
+      collector,
+    )
+    inspected.entry.parentRootId = rootParentBySubagent.get(subId)
+    subagents.push(inspected.entry)
+    subagentBytes += inspected.logBytes
+    projectionBytes += inspected.projectionBytes
+    rewindBytes += inspected.rewindBytes
+  }
+
+  const allTargetIds = [...unique, ...subagentIds]
+  const allTargetSet = new Set(allTargetIds)
+  const spills = await findSpillDirectories(ctx, allTargetIds)
   const spillBytes = spills.reduce((sum, spill) => sum + spill.bytes, 0)
 
-  let remainingUnreadable = false
-  let referenced = new Map()
-  if (attachments.size > 0) {
-    const remaining = snapshots.filter((snapshot) => !unique.includes(snapshot.header.id))
-    if (remaining.length > MAX_REFERENCE_SESSIONS) {
-      remainingUnreadable = true
-      warnings.push(`There are more than ${MAX_REFERENCE_SESSIONS} remaining Sessions; attachment sharing was not checked so attachments will be kept.`)
-    } else {
-      const indexed = await indexRemainingAttachments(ctx, remaining, warnings)
-      remainingUnreadable = indexed.unreadable
-      referenced = indexed.referenced
+  const remainingSnapshots = snapshots.filter((snapshot) => !allTargetSet.has(snapshot.header.id))
+  const resolvedRemaining = await resolveAttachmentsWithRemaining(
+    ctx,
+    collector.attachments,
+    {
+      snapshots: remainingSnapshots,
+      needWorktreeRefs: collector.ownedWorktrees.length > 0,
+    },
+    allTargetSet,
+    collector.unreadable,
+    warnings,
+  )
+
+  let worktrees = []
+  if (collector.ownedWorktrees.length > 0) {
+    const survivingPaths = collectSurvivingWorktreePaths(
+      ctx,
+      remainingSnapshots,
+      allTargetSet,
+      resolvedRemaining.worktreeRefs,
+    )
+    worktrees = await inspectWorktrees(ctx, collector.ownedWorktrees, survivingPaths, worktreeHelpers, warnings)
+    if (resolvedRemaining.remainingUnreadable) {
+      warnings.push('Some remaining Sessions could not be verified; eligible worktrees were kept conservatively.')
+      worktrees = worktrees.map((wt) => (
+        wt.status === 'shared'
+          ? wt
+          : {
+              ...wt,
+              status: 'shared',
+              deletableByDefault: false,
+              requiresForce: false,
+              branchDeletableByDefault: false,
+              branchRequiresForce: false,
+            }
+      ))
     }
   }
 
-  const attachmentList = []
-  for (const attachment of attachments.values()) {
-    const users = referenced.get(attachment.id)
-    const sharedWith = users === undefined ? [] : [...users].filter((id) => !unique.includes(id))
-    const recognized = /^sha256:[0-9a-f]{64}$/i.test(attachment.id)
-    const deletable = recognized && !remainingUnreadable && sharedWith.length === 0 && unreadable.size === 0
-    let reasonCode
-    if (!recognized) reasonCode = 'unrecognised'
-    else if (unreadable.size > 0) reasonCode = 'unreadable-selected'
-    else if (remainingUnreadable) reasonCode = 'unreadable-remaining'
-    else if (sharedWith.length > 0) reasonCode = 'shared'
-    attachmentList.push({
-      id: attachment.id,
-      kind: attachment.kind,
-      name: attachment.name,
-      bytes: attachment.bytes,
-      deletable,
-      reasonCode,
-      sharedWith,
-    })
-  }
-
-  const attachmentBytes = attachmentList
+  const attachmentBytes = resolvedRemaining.attachmentList
     .filter((item) => item.deletable)
     .reduce((sum, item) => sum + item.bytes, 0)
+  const worktreeBytes = worktrees
+    .filter((wt) => wt.deletableByDefault === true)
+    .reduce((sum, wt) => sum + (wt.bytes || 0), 0)
+  const dirtyWorktreeBytes = worktrees
+    .filter((wt) => wt.deletableByDefault !== true && wt.requiresForce === true)
+    .reduce((sum, wt) => sum + (wt.bytes || 0), 0)
 
   return {
     sessions,
-    attachments: attachmentList,
+    subagents,
+    attachments: resolvedRemaining.attachmentList,
     spills,
+    rewindSnapshots: collector.rewindSnapshots,
+    worktrees,
     warnings,
     totals: {
       sessionBytes,
+      subagentBytes,
       projectionBytes,
       attachmentBytes,
       spillBytes,
-      totalBytes: sessionBytes + projectionBytes + attachmentBytes + spillBytes,
+      rewindBytes,
+      worktreeBytes,
+      dirtyWorktreeBytes,
+      totalBytes: sessionBytes + subagentBytes + projectionBytes + attachmentBytes + spillBytes + rewindBytes + worktreeBytes,
     },
   }
+}
+
+async function removeSingleSessionLogAndCheckpoint(ctx, root, session, report, failedSessions, counterBucket) {
+  const id = session.id
+  if (isAgentRunning(ctx, id)) {
+    failedSessions.add(id)
+    report.errors.push({ scope: 'session-live', id, message: 'The Session started running; its log was kept.' })
+    return { removed: false }
+  }
+
+  const wasOpen = isSessionOpen(ctx, id)
+  let logResolution
+  if (session.missing === true) {
+    logResolution = { missing: true }
+  } else {
+    logResolution = await resolveSessionDirectoryResult(root, { cwd: session.cwd }, id)
+    if (logResolution.error !== undefined) {
+      failedSessions.add(id)
+      report.errors.push({
+        scope: 'session-log',
+        id,
+        message: `cannot inspect the Session log directory: ${describeFsError(logResolution.error)}`,
+      })
+      return { removed: false }
+    }
+  }
+
+  if (isAgentRunning(ctx, id)) {
+    failedSessions.add(id)
+    report.errors.push({ scope: 'session-live', id, message: 'The Session started running before deletion; its log was kept.' })
+    return { removed: false }
+  }
+
+  const expectedProjectionBytes = session.projectionCache?.exists === true
+    ? session.projectionCache.bytes
+    : undefined
+  const projection = await removeProjectionCache(ctx, id, report.warnings, expectedProjectionBytes)
+  if (projection.removed) {
+    report.projection.removed += 1
+    report.projection.bytes += projection.bytes
+  } else if (projection.status === 'changed') {
+    report.errors.push({ scope: 'projection', id, message: 'The checkpoint changed and was kept.' })
+  } else if (projection.status === 'failed') {
+    report.errors.push({ scope: 'projection', id, message: formatError(projection.error) })
+  }
+
+  if (logResolution.missing === true) {
+    counterBucket.missing += 1
+  } else {
+    try {
+      const removal = await removeSessionDirectory(root, logResolution.directory, id, session.logManifestHash)
+      if (removal.removed) {
+        report.logs.removed += 1
+        report.logs.bytes += removal.bytes
+      } else {
+        counterBucket.missing += 1
+      }
+    } catch (error) {
+      failedSessions.add(id)
+      report.errors.push({ scope: 'session-log', id, message: formatError(error) })
+      return { removed: false }
+    }
+  }
+
+  counterBucket.removed += 1
+  return { removed: true, wasOpen }
 }
 
 async function executeDeletion(ctx, body, tokenRecord) {
@@ -1515,19 +1941,23 @@ async function executeDeletion(ctx, body, tokenRecord) {
   if (planFingerprint(plan) !== tokenRecord.fingerprint) {
     throw new HttpError(409, 'stale-plan', 'Session data changed after confirmation was prepared. Try again.')
   }
-  for (const session of plan.sessions) {
+  for (const session of [...plan.sessions, ...(plan.subagents || [])]) {
     if (isAgentRunning(ctx, session.id)) {
       throw new HttpError(409, 'session-live', `Session ${session.id} is still running; stop it before deleting.`)
     }
   }
   tokenRecord.started = true
 
+  const forceDirtyWorktrees = body.forceDirtyWorktrees === true
   const report = {
     sessions: { requested: plan.sessions.length, removed: 0, missing: 0, deferred: 0 },
+    subagents: { requested: (plan.subagents || []).length, removed: 0, missing: 0 },
     logs: { removed: 0, bytes: 0 },
     projection: { removed: 0, bytes: 0 },
     attachments: { removed: 0, bytes: 0, skipped: 0 },
     spills: { removed: 0, bytes: 0, skipped: 0 },
+    rewind: { removed: 0, bytes: 0, skipped: 0 },
+    worktrees: { removed: 0, branchesRemoved: 0, pruned: 0, bytes: 0, skipped: 0 },
     pending: [],
     errors: [],
     warnings: [...plan.warnings],
@@ -1539,76 +1969,30 @@ async function executeDeletion(ctx, body, tokenRecord) {
   }
 
   const root = persistenceRoot(ctx)
+  const failedParents = new Set()
   const failedSessions = new Set()
   const removedSessions = []
+  const removedSubagents = []
 
-  /* Phase 1: Verify log accessibility first, then remove checkpoint & log. */
+  /* Phase 1: Remove parent checkpoints/logs, then cascade to child subagents. */
   for (const session of plan.sessions) {
-    const id = session.id
-    const workspace = workspaceBySession.get(id)
-
-    if (isAgentRunning(ctx, id)) {
-      failedSessions.add(id)
-      report.errors.push({ scope: 'session-live', id, message: 'The Session started running; its log was kept.' })
+    const res = await removeSingleSessionLogAndCheckpoint(ctx, root, session, report, failedSessions, report.sessions)
+    if (!res.removed) {
+      failedParents.add(session.id)
       continue
     }
+    removedSessions.push({ session, wasOpen: res.wasOpen, workspace: workspaceBySession.get(session.id) })
+  }
 
-    const wasOpen = isSessionOpen(ctx, id)
-    let logResolution
-    if (session.missing === true) {
-      logResolution = { missing: true }
-    } else {
-      logResolution = await resolveSessionDirectoryResult(root, { cwd: session.cwd }, id)
-      if (logResolution.error !== undefined) {
-        failedSessions.add(id)
-        report.errors.push({
-          scope: 'session-log',
-          id,
-          message: `cannot inspect the Session log directory: ${describeFsError(logResolution.error)}`,
-        })
-        continue
-      }
-    }
-
-    if (isAgentRunning(ctx, id)) {
-      failedSessions.add(id)
-      report.errors.push({ scope: 'session-live', id, message: 'The Session started running before deletion; its log was kept.' })
+  for (const sub of (plan.subagents || [])) {
+    if (failedParents.has(sub.parentRootId)) {
+      failedSessions.add(sub.id)
       continue
     }
-
-    const expectedProjectionBytes = session.projectionCache?.exists === true
-      ? session.projectionCache.bytes
-      : undefined
-    const projection = await removeProjectionCache(ctx, id, report.warnings, expectedProjectionBytes)
-    if (projection.removed) {
-      report.projection.removed += 1
-      report.projection.bytes += projection.bytes
-    } else if (projection.status === 'changed') {
-      report.errors.push({ scope: 'projection', id, message: 'The checkpoint changed and was kept.' })
-    } else if (projection.status === 'failed') {
-      report.errors.push({ scope: 'projection', id, message: formatError(projection.error) })
+    const res = await removeSingleSessionLogAndCheckpoint(ctx, root, sub, report, failedSessions, report.subagents)
+    if (res.removed) {
+      removedSubagents.push({ session: sub, wasOpen: res.wasOpen, workspace: workspaceBySession.get(sub.id) })
     }
-
-    if (logResolution.missing === true) {
-      report.sessions.missing += 1
-    } else {
-      try {
-        const removal = await removeSessionDirectory(root, logResolution.directory, id, session.logManifestHash)
-        if (removal.removed) {
-          report.logs.removed += 1
-          report.logs.bytes += removal.bytes
-        } else {
-          report.sessions.missing += 1
-        }
-      } catch (error) {
-        failedSessions.add(id)
-        report.errors.push({ scope: 'session-log', id, message: formatError(error) })
-        continue
-      }
-    }
-
-    report.sessions.removed += 1
-    removedSessions.push({ session, wasOpen, workspace })
   }
 
   /* Phase 2: Workspace, archive, and pin bookkeeping. */
@@ -1631,7 +2015,7 @@ async function executeDeletion(ctx, body, tokenRecord) {
     const id = session.id
     if (wasOpen || isSessionOpen(ctx, id)) {
       await deferPending(id, `Session ${id}: files were removed now; workspace and archive bookkeeping will finalize on the next Harness start.`)
-      attachmentCache.delete(id)
+      sessionScanCache.delete(id)
       continue
     }
     let detached = workspace === undefined
@@ -1645,7 +2029,7 @@ async function executeDeletion(ctx, body, tokenRecord) {
     }
     if (!detached) {
       await deferPending(id, `Session ${id}: files were removed, but detaching from workspace failed; bookkeeping will retry on the next start.`)
-      attachmentCache.delete(id)
+      sessionScanCache.delete(id)
       continue
     }
     try {
@@ -1653,7 +2037,7 @@ async function executeDeletion(ctx, body, tokenRecord) {
     } catch (error) {
       report.errors.push({ scope: 'unarchive', id, message: formatError(error) })
       await deferPending(id, `Session ${id}: files were removed, but unarchiving failed; bookkeeping will retry on the next start.`)
-      attachmentCache.delete(id)
+      sessionScanCache.delete(id)
       continue
     }
     try {
@@ -1662,36 +2046,61 @@ async function executeDeletion(ctx, body, tokenRecord) {
       report.errors.push({ scope: 'unpin', id, message: formatError(error) })
       await deferPending(id, `Session ${id}: files were removed, but unpinning failed; bookkeeping will retry on the next start.`)
     }
-    attachmentCache.delete(id)
+    sessionScanCache.delete(id)
+  }
+
+  const archivedSet = new Set(ctx.workspaceRegistry.archivedSessionIds)
+  for (const { session, wasOpen, workspace } of removedSubagents) {
+    const id = session.id
+    if (workspace !== undefined || archivedSet.has(id)) {
+      if (wasOpen || isSessionOpen(ctx, id)) {
+        await deferPending(id, `Subagent Session ${id}: files were removed now; archive bookkeeping will finalize on the next Harness start.`)
+      } else {
+        try {
+          if (workspace !== undefined) await workspace.detachSession(id)
+          if (archivedSet.has(id)) await ctx.workspaceRegistry.unarchiveSession(id)
+          await ctx.workspaceRegistry.unpinSession(id)
+        } catch (error) {
+          report.errors.push({ scope: 'workspace', id, message: formatError(error) })
+        }
+      }
+    }
+    sessionScanCache.delete(id)
   }
 
   /* Phase 3: Protect artifacts still referenced by any Session whose log failed to delete. */
   let protectedAttachments = null
   let protectedSpills = null
+  let protectedRewinds = null
+  let protectedWorktreeSessions = null
   if (failedSessions.size > 0) {
     protectedAttachments = new Set()
     protectedSpills = new Set(failedSessions)
+    protectedRewinds = new Set(failedSessions)
+    protectedWorktreeSessions = new Set(failedSessions)
     try {
       const snapshots = await ctx.sessionPersistence.list()
       const snapshotById = new Map(snapshots.map((snapshot) => [snapshot.header.id, snapshot]))
       for (const id of failedSessions) {
         const snapshot = snapshotById.get(id)
         if (snapshot === undefined) continue
-        const read = await attachmentsFor(ctx, id, snapshot.revision)
-        if (read.truncated === true) throw new Error('surviving Session log exceeds the event limit')
-        for (const attachmentId of read.attachments.keys()) protectedAttachments.add(attachmentId)
+        const scan = await scanSessionEvents(ctx, id, snapshot.revision)
+        if (scan.truncated === true) throw new Error('surviving Session log exceeds the event limit')
+        for (const attachmentId of scan.attachments.keys()) protectedAttachments.add(attachmentId)
       }
     } catch (error) {
       protectedAttachments = 'all'
       protectedSpills = 'all'
-      report.warnings.push(`A surviving Session could not be inspected (${formatError(error)}); attachments and spill directories were kept.`)
+      protectedRewinds = 'all'
+      protectedWorktreeSessions = 'all'
+      report.warnings.push(`A surviving Session could not be inspected (${formatError(error)}); attachments, spill directories, rewind snapshots, and worktrees were kept.`)
     }
     report.warnings.push(`${failedSessions.size} Session log(s) could not be deleted; artifacts referenced by surviving Sessions were kept.`)
   }
 
   const isBlocked = (set, key) => set === 'all' || (set !== null && set.has(key))
 
-  /* Phase 4: Spilled tool output & unreferenced attachments. */
+  /* Phase 4: Spilled tool output, rewind snapshots, unreferenced attachments, and worktrees. */
   for (const spill of plan.spills) {
     if (isBlocked(protectedSpills, spill.id)) {
       report.spills.skipped += 1
@@ -1713,6 +2122,27 @@ async function executeDeletion(ctx, body, tokenRecord) {
     }
   }
 
+  for (const rewindEntry of (plan.rewindSnapshots || [])) {
+    if (isBlocked(protectedRewinds, rewindEntry.id)) {
+      report.rewind.skipped += 1
+      continue
+    }
+    try {
+      const removal = await removeRewindSnapshot(rewindEntry)
+      if (removal.removed) {
+        report.rewind.removed += 1
+        report.rewind.bytes += removal.bytes
+      } else {
+        report.rewind.skipped += 1
+        if (removal.reason === 'changed') {
+          report.errors.push({ scope: 'rewind', id: rewindEntry.directory, message: 'The rewind snapshot directory changed and was kept.' })
+        }
+      }
+    } catch (error) {
+      report.errors.push({ scope: 'rewind', id: rewindEntry.directory, message: formatError(error) })
+    }
+  }
+
   for (const attachment of plan.attachments) {
     if (attachment.deletable !== true || isBlocked(protectedAttachments, attachment.id)) {
       report.attachments.skipped += 1
@@ -1731,11 +2161,680 @@ async function executeDeletion(ctx, body, tokenRecord) {
     }
   }
 
+  for (const wt of (plan.worktrees || [])) {
+    const blockedByFailed = protectedWorktreeSessions === 'all' ||
+      (protectedWorktreeSessions !== null && wt.sessionIds.some((sid) => protectedWorktreeSessions.has(sid)))
+    if (blockedByFailed) {
+      report.worktrees.skipped += 1
+      continue
+    }
+    try {
+      const outcome = await removeWorktreeEntry(wt, worktreeHelpers, { force: forceDirtyWorktrees })
+      if (outcome.worktreeRemoved) {
+        report.worktrees.removed += 1
+        report.worktrees.bytes += outcome.bytes
+      }
+      if (outcome.branchRemoved) report.worktrees.branchesRemoved += 1
+      if (outcome.pruned) report.worktrees.pruned += 1
+      if (outcome.skipped) report.worktrees.skipped += 1
+    } catch (error) {
+      report.errors.push({ scope: 'worktree', id: wt.path, message: formatError(error) })
+    }
+  }
+
   /* Phase 5: Background reconciliation for the derived search index. */
-  if (report.sessions.removed > 0 && typeof ctx.sessionQuery.searchSessions === 'function') {
+  if ((report.sessions.removed > 0 || report.subagents.removed > 0) && typeof ctx.sessionQuery.searchSessions === 'function') {
     Promise.resolve()
       .then(() => ctx.sessionQuery.searchSessions({ query: 'session-cleaner', limit: 1 }))
       .catch(() => {})
+  }
+
+  completePlanToken(tokenRecord)
+  return report
+}
+
+/* ------------------------------------------------------------------------- *
+ * Orphan residuals & rebuildable cache maintenance (Settings only)
+ * ------------------------------------------------------------------------- */
+
+function hasLiveSubagentChain(sessionId, ctx, snapshotById, workspaceIds, archivedIds, memo) {
+  if (memo.has(sessionId)) return memo.get(sessionId)
+  const visiting = new Set()
+  const chain = []
+  let currentId = sessionId
+  let alive = false
+  while (typeof currentId === 'string' && currentId.length > 0) {
+    if (visiting.has(currentId)) {
+      alive = true
+      break
+    }
+    visiting.add(currentId)
+    chain.push(currentId)
+    if (isSessionOpen(ctx, currentId) || isAgentRunning(ctx, currentId)) {
+      alive = true
+      break
+    }
+    if (workspaceIds.has(currentId) || archivedIds.has(currentId)) {
+      alive = true
+      break
+    }
+    const snap = snapshotById.get(currentId)
+    if (snap === undefined) {
+      alive = false
+      break
+    }
+    if (snap.header?.origin !== 'subagent') {
+      alive = true
+      break
+    }
+    currentId = snap.header?.parentSession
+  }
+  for (const id of chain) memo.set(id, alive)
+  return alive
+}
+
+async function scanOrphanCheckpoints(ctx, allKnownIds, warnings) {
+  const dir = join(homeDirectory(), 'storages', 'session_projcache', 'sessions')
+  const storageRoot = join(homeDirectory(), 'storages')
+  const items = []
+  let dirEntries
+  try {
+    dirEntries = await readdir(dir, { withFileTypes: true })
+  } catch (error) {
+    if (errorCode(error) !== 'ENOENT') warnings.push(`Checkpoints: cannot scan ${dir} (${describeFsError(error)}).`)
+    return items
+  }
+  for (const entry of dirEntries) {
+    if (!entry.isFile() || entry.isSymbolicLink()) continue
+    const match = /^([A-Za-z0-9._-]+)\.json(?:\.bak\..+)?$/.exec(entry.name)
+    if (match === null) continue
+    const id = match[1]
+    if (!isSafeSessionId(id) || allKnownIds.has(id) || isSessionOpen(ctx, id) || isAgentRunning(ctx, id)) continue
+    const path = join(dir, entry.name)
+    if (await hasSymlinkAncestor(path, storageRoot)) continue
+    const info = await lstatSafe(path)
+    if (info !== undefined && info.isFile() && !info.isSymbolicLink()) {
+      items.push({ id, path, bytes: info.size })
+    }
+  }
+  return items
+}
+
+async function scanOrphanRewinds(ctx, allKnownIds) {
+  const root = rewindSnapshotsRoot()
+  const items = []
+  let dirEntries
+  try {
+    dirEntries = await readdir(root, { withFileTypes: true })
+  } catch {
+    return items
+  }
+  for (const entry of dirEntries) {
+    if (!entry.isDirectory() || entry.isSymbolicLink() || !isSafeSessionId(entry.name)) continue
+    if (allKnownIds.has(entry.name) || isSessionOpen(ctx, entry.name) || isAgentRunning(ctx, entry.name)) continue
+    const inspected = await inspectRewindSnapshot(entry.name)
+    if (inspected !== undefined && inspected.symlink !== true) items.push(inspected)
+  }
+  return items
+}
+
+async function scanOrphanAttachments(ctx, snapshots, warnings) {
+  const attachmentRoot = join(homeDirectory(), 'attachments', 'v1')
+  const byId = new Map()
+  for (const sub of ['objects', 'file-objects', 'files']) {
+    const base = join(attachmentRoot, sub)
+    let prefixes
+    try {
+      prefixes = await readdir(base, { withFileTypes: true })
+    } catch {
+      continue
+    }
+    for (const prefixEntry of prefixes) {
+      if (!prefixEntry.isDirectory() || prefixEntry.isSymbolicLink() || !/^[0-9a-f]{2}$/i.test(prefixEntry.name)) continue
+      const prefixDir = join(base, prefixEntry.name)
+      let files
+      try {
+        files = await readdir(prefixDir, { withFileTypes: true })
+      } catch {
+        continue
+      }
+      for (const fileEntry of files) {
+        if (fileEntry.isSymbolicLink() || !/^[0-9a-f]{64}$/i.test(fileEntry.name)) continue
+        const digest = fileEntry.name.toLowerCase()
+        const id = `sha256:${digest}`
+        const full = join(prefixDir, fileEntry.name)
+        let bytes = 0
+        if (fileEntry.isFile()) bytes = await sizeOfFile(full)
+        else if (fileEntry.isDirectory() && sub === 'files') bytes = await sizeOfDirectory(full)
+        else continue
+        const prev = byId.get(id)
+        if (prev === undefined) byId.set(id, { id, digest, bytes })
+        else prev.bytes += bytes
+      }
+    }
+  }
+  if (byId.size === 0) return { items: [], verified: true }
+
+  if (snapshots.length > MAX_REFERENCE_SESSIONS) {
+    warnings.push(`There are more than ${MAX_REFERENCE_SESSIONS} Sessions; orphan attachments were skipped for safety.`)
+    return { items: [], verified: false }
+  }
+  const indexed = await indexRemainingSessions(ctx, snapshots, warnings, {
+    reason: 'attachments cannot be proven unreferenced and were skipped.',
+  })
+  if (indexed.unreadable) {
+    return { items: [], verified: false }
+  }
+  const items = []
+  for (const item of byId.values()) {
+    if (!indexed.referenced.has(item.id)) items.push(item)
+  }
+  return { items, verified: true }
+}
+
+async function scanRequestImageCache() {
+  const root = join(homeDirectory(), 'cache', 'attachments', 'request-images')
+  const items = []
+  const rootInfo = await lstatSafe(root)
+  if (rootInfo === undefined || rootInfo.isSymbolicLink() || !rootInfo.isDirectory()) return items
+  const stack = [root]
+  let seen = 0
+  while (stack.length > 0 && seen < MAX_LOG_SCAN_ENTRIES) {
+    const current = stack.pop()
+    let entries
+    try {
+      entries = await readdir(current, { withFileTypes: true })
+    } catch {
+      continue
+    }
+    for (const entry of entries) {
+      seen += 1
+      if (seen > MAX_LOG_SCAN_ENTRIES) break
+      if (entry.isSymbolicLink()) continue
+      const full = join(current, entry.name)
+      if (entry.isDirectory()) stack.push(full)
+      else if (entry.isFile()) {
+        const info = await lstatSafe(full)
+        if (info !== undefined && info.isFile() && !info.isSymbolicLink()) {
+          items.push({ path: full, root, bytes: info.size })
+        }
+      }
+    }
+  }
+  return items
+}
+
+async function scanStaleTempDirs(ctx) {
+  const tempHook = testHook('tempRoot')
+  const tempBase = resolve(typeof tempHook === 'function' ? tempHook() : tmpdir())
+  const ageHook = testHook('staleTempAgeMs')
+  const staleAgeMs = typeof ageHook === 'function' ? ageHook() : DEFAULT_STALE_TEMP_AGE_MS
+  const cutoff = Date.now() - staleAgeMs
+
+  let activeSpillRoot
+  try {
+    const spill = typeof ctx.get === 'function' ? ctx.get('spillStore') : undefined
+    if (spill !== undefined && typeof spill.root === 'string' && isAbsolute(spill.root)) {
+      activeSpillRoot = resolve(spill.root)
+    }
+  } catch {
+    activeSpillRoot = undefined
+  }
+
+  const items = []
+  let entries
+  try {
+    entries = await readdir(tempBase, { withFileTypes: true })
+  } catch {
+    return items
+  }
+  for (const entry of entries) {
+    if (!entry.isDirectory() || entry.isSymbolicLink() || !STALE_TEMP_PREFIX_RE.test(entry.name)) continue
+    const full = join(tempBase, entry.name)
+    if (activeSpillRoot !== undefined && samePath(full, activeSpillRoot)) continue
+    const info = await lstatSafe(full)
+    if (info === undefined || info.isSymbolicLink() || !info.isDirectory() || info.mtimeMs > cutoff) continue
+
+    let childRecent = false
+    try {
+      const children = await readdir(full, { withFileTypes: true })
+      for (const child of children) {
+        const childInfo = await lstatSafe(join(full, child.name))
+        if (childInfo !== undefined && childInfo.mtimeMs > cutoff) {
+          childRecent = true
+          break
+        }
+      }
+    } catch {
+      continue
+    }
+    if (childRecent) continue
+    items.push({ path: full, base: tempBase, name: entry.name, bytes: await sizeOfDirectory(full) })
+  }
+  return items
+}
+
+async function scanLegacyJournals() {
+  const home = homeDirectory()
+  const items = []
+  const filePath = join(home, LEGACY_JOURNAL_FILE)
+  const fileInfo = await lstatSafe(filePath)
+  if (fileInfo !== undefined && fileInfo.isFile() && !fileInfo.isSymbolicLink()) {
+    items.push({ path: filePath, kind: 'file', home, bytes: fileInfo.size })
+  }
+  const histPath = join(home, LEGACY_JOURNAL_HISTORY_DIR)
+  const histInfo = await lstatSafe(histPath)
+  if (histInfo !== undefined && histInfo.isDirectory() && !histInfo.isSymbolicLink()) {
+    items.push({ path: histPath, kind: 'dir', home, bytes: await sizeOfDirectory(histPath) })
+  }
+  return items
+}
+
+async function buildOrphanScan(ctx) {
+  await assertJsonlPersistence(ctx)
+  const snapshots = await ctx.sessionPersistence.list()
+  const snapshotById = new Map(snapshots.map((snapshot) => [snapshot.header.id, snapshot]))
+  const registry = ctx.workspaceRegistry
+  const workspaceIds = new Set()
+  for (const workspace of registry.list()) {
+    for (const sessionId of workspace.sessionIds) workspaceIds.add(sessionId)
+  }
+  const archivedIds = new Set(registry.archivedSessionIds)
+  const pinnedIds = new Set(Array.isArray(registry.pinnedSessionIds) ? registry.pinnedSessionIds : [])
+  const pendingIds = await readPendingIds()
+  const allKnownIds = new Set([
+    ...snapshotById.keys(),
+    ...workspaceIds,
+    ...archivedIds,
+    ...pinnedIds,
+    ...pendingIds,
+  ])
+
+  const warnings = []
+  const root = persistenceRoot(ctx)
+  const chainMemo = new Map()
+  const orphanSubIds = []
+  for (const snapshot of snapshots) {
+    const id = snapshot.header?.id
+    if (snapshot.header?.origin !== 'subagent' || !isSafeSessionId(id)) continue
+    if (!hasLiveSubagentChain(id, ctx, snapshotById, workspaceIds, archivedIds, chainMemo)) {
+      orphanSubIds.push(id)
+    }
+  }
+
+  const subagentCollector = {
+    attachments: new Map(),
+    unreadable: new Set(),
+    rewindSnapshots: [],
+  }
+  const orphanSubagentSessions = []
+  let subLogBytes = 0
+  let subProjBytes = 0
+  let subRewindBytes = 0
+  for (const id of orphanSubIds) {
+    const inspected = await inspectTargetSessionArtifact(ctx, root, id, snapshotById.get(id), undefined, warnings, subagentCollector)
+    orphanSubagentSessions.push(inspected.entry)
+    subLogBytes += inspected.logBytes
+    subProjBytes += inspected.projectionBytes
+    subRewindBytes += inspected.rewindBytes
+  }
+  const orphanSubagentSpills = orphanSubIds.length > 0 ? await findSpillDirectories(ctx, orphanSubIds) : []
+  const subSpillBytes = orphanSubagentSpills.reduce((sum, s) => sum + s.bytes, 0)
+
+  const checkpoints = await scanOrphanCheckpoints(ctx, allKnownIds, warnings)
+  const rewinds = await scanOrphanRewinds(ctx, allKnownIds)
+  const orphanAttachmentsResult = await scanOrphanAttachments(ctx, snapshots, warnings)
+  const requestImages = await scanRequestImageCache()
+  const staleTempDirs = await scanStaleTempDirs(ctx)
+  const legacyJournals = await scanLegacyJournals()
+
+  const data = {
+    orphanSubagents: {
+      sessions: orphanSubagentSessions,
+      spills: orphanSubagentSpills,
+      rewindSnapshots: subagentCollector.rewindSnapshots,
+      attachments: subagentCollector.attachments,
+      unreadable: subagentCollector.unreadable,
+      count: orphanSubagentSessions.length,
+      bytes: subLogBytes + subProjBytes + subSpillBytes + subRewindBytes,
+    },
+    orphanCheckpoints: {
+      items: checkpoints,
+      count: checkpoints.length,
+      bytes: checkpoints.reduce((sum, item) => sum + item.bytes, 0),
+    },
+    orphanRewindSnapshots: {
+      items: rewinds,
+      count: rewinds.length,
+      bytes: rewinds.reduce((sum, item) => sum + item.bytes, 0),
+    },
+    orphanAttachments: {
+      items: orphanAttachmentsResult.items,
+      verified: orphanAttachmentsResult.verified,
+      count: orphanAttachmentsResult.items.length,
+      bytes: orphanAttachmentsResult.items.reduce((sum, item) => sum + item.bytes, 0),
+    },
+    requestImageCache: {
+      items: requestImages,
+      count: requestImages.length,
+      bytes: requestImages.reduce((sum, item) => sum + item.bytes, 0),
+    },
+    staleTempDirs: {
+      items: staleTempDirs,
+      count: staleTempDirs.length,
+      bytes: staleTempDirs.reduce((sum, item) => sum + item.bytes, 0),
+    },
+    legacyJournals: {
+      items: legacyJournals,
+      count: legacyJournals.length,
+      bytes: legacyJournals.reduce((sum, item) => sum + item.bytes, 0),
+    },
+  }
+
+  const categoryFingerprints = {
+    orphanSubagents: JSON.stringify({
+      sessions: sessionEntriesFingerprint(data.orphanSubagents.sessions),
+      spills: data.orphanSubagents.spills.map((s) => [s.directory, s.bytes]).sort((a, b) => a[0].localeCompare(b[0])),
+      rewinds: data.orphanSubagents.rewindSnapshots.map((r) => [r.directory, r.bytes]).sort((a, b) => a[0].localeCompare(b[0])),
+    }),
+    orphanCheckpoints: JSON.stringify(
+      checkpoints.map((item) => [item.path, item.bytes]).sort((a, b) => a[0].localeCompare(b[0])),
+    ),
+    orphanRewindSnapshots: JSON.stringify(
+      rewinds.map((item) => [item.directory, item.bytes]).sort((a, b) => a[0].localeCompare(b[0])),
+    ),
+    orphanAttachments: JSON.stringify({
+      verified: orphanAttachmentsResult.verified,
+      items: orphanAttachmentsResult.items.map((item) => [item.id, item.bytes]).sort((a, b) => a[0].localeCompare(b[0])),
+    }),
+    requestImageCache: JSON.stringify(
+      requestImages.map((item) => [item.path, item.bytes]).sort((a, b) => a[0].localeCompare(b[0])),
+    ),
+    staleTempDirs: JSON.stringify(
+      staleTempDirs.map((item) => [item.path, item.bytes]).sort((a, b) => a[0].localeCompare(b[0])),
+    ),
+    legacyJournals: JSON.stringify(
+      legacyJournals.map((item) => [item.path, item.bytes]).sort((a, b) => a[0].localeCompare(b[0])),
+    ),
+  }
+
+  return { data, snapshots, categoryFingerprints, warnings }
+}
+
+function summarizeOrphanScan(scan, confirmToken) {
+  const categories = {}
+  let totalBytes = 0
+  for (const key of ORPHAN_CATEGORIES) {
+    const cat = scan.data[key]
+    categories[key] = {
+      count: cat.count,
+      bytes: cat.bytes,
+      ...(key === 'orphanAttachments' ? { verified: cat.verified } : {}),
+    }
+    totalBytes += cat.bytes
+  }
+  return {
+    categories,
+    totalBytes,
+    warnings: scan.warnings,
+    confirmToken,
+  }
+}
+
+async function scanOrphans(ctx) {
+  const scan = await buildOrphanScan(ctx)
+  const confirmToken = issueToken(orphanPlanTokens, {
+    categoryFingerprints: scan.categoryFingerprints,
+  })
+  return summarizeOrphanScan(scan, confirmToken)
+}
+
+async function cleanOrphans(ctx, body, tokenRecord) {
+  await assertJsonlPersistence(ctx)
+  if (tokenRecord === undefined) {
+    throw new HttpError(409, 'plan-required', 'Scan residuals again before cleaning.')
+  }
+  if (body.confirmed !== true) {
+    throw new HttpError(400, 'confirmation-required', 'Explicit confirmation is required.')
+  }
+  const requestedCategories = Array.isArray(body.categories)
+    ? [...new Set(body.categories)].filter((key) => ORPHAN_CATEGORIES.includes(key))
+    : []
+  if (requestedCategories.length === 0) {
+    throw new HttpError(400, 'no-orphan-categories', 'Select at least one residual category to clean.')
+  }
+
+  const fresh = await buildOrphanScan(ctx)
+  for (const key of requestedCategories) {
+    if (fresh.categoryFingerprints[key] !== tokenRecord.categoryFingerprints[key]) {
+      throw new HttpError(409, 'stale-plan', 'Residual files changed after the scan. Scan again before cleaning.')
+    }
+  }
+  tokenRecord.started = true
+
+  const byCategory = {}
+  for (const key of ORPHAN_CATEGORIES) {
+    byCategory[key] = { removed: 0, bytes: 0, skipped: 0 }
+  }
+  const report = {
+    freedBytes: 0,
+    removedItems: 0,
+    byCategory,
+    errors: [],
+    warnings: [...fresh.warnings],
+  }
+  const deletedAttachments = new Set()
+
+  if (requestedCategories.includes('orphanAttachments')) {
+    const cat = fresh.data.orphanAttachments
+    for (const item of cat.items) {
+      try {
+        const removal = await removeAttachment(item)
+        if (removal.removed) {
+          deletedAttachments.add(item.id)
+          byCategory.orphanAttachments.removed += 1
+          byCategory.orphanAttachments.bytes += removal.bytes
+        } else {
+          byCategory.orphanAttachments.skipped += 1
+        }
+      } catch (error) {
+        report.errors.push({ scope: 'orphanAttachments', id: item.id, message: formatError(error) })
+      }
+    }
+  }
+
+  if (requestedCategories.includes('orphanSubagents')) {
+    const sub = fresh.data.orphanSubagents
+    const root = persistenceRoot(ctx)
+    const failedSub = new Set()
+    const subCounter = { removed: 0, missing: 0 }
+    const subDummyReport = {
+      logs: { removed: 0, bytes: 0 },
+      projection: { removed: 0, bytes: 0 },
+      errors: report.errors,
+      warnings: report.warnings,
+    }
+    const removedSubIds = new Set()
+    for (const session of sub.sessions) {
+      const beforeProj = subDummyReport.projection.bytes
+      const beforeLog = subDummyReport.logs.bytes
+      const res = await removeSingleSessionLogAndCheckpoint(ctx, root, session, subDummyReport, failedSub, subCounter)
+      if (res.removed) {
+        removedSubIds.add(session.id)
+        byCategory.orphanSubagents.removed += 1
+        byCategory.orphanSubagents.bytes += (subDummyReport.projection.bytes - beforeProj) + (subDummyReport.logs.bytes - beforeLog)
+        sessionScanCache.delete(session.id)
+      } else {
+        byCategory.orphanSubagents.skipped += 1
+      }
+    }
+    for (const spill of sub.spills) {
+      if (failedSub.has(spill.id)) continue
+      try {
+        const res = await removeSpillDirectory(ctx, spill)
+        if (res.removed) byCategory.orphanSubagents.bytes += res.bytes
+      } catch (error) {
+        report.errors.push({ scope: 'orphanSubagents', id: spill.directory, message: formatError(error) })
+      }
+    }
+    for (const rw of sub.rewindSnapshots) {
+      if (failedSub.has(rw.id)) continue
+      try {
+        const res = await removeRewindSnapshot(rw)
+        if (res.removed) byCategory.orphanSubagents.bytes += res.bytes
+      } catch (error) {
+        report.errors.push({ scope: 'orphanSubagents', id: rw.directory, message: formatError(error) })
+      }
+    }
+    if (removedSubIds.size > 0 && sub.attachments.size > 0 && sub.unreadable.size === 0) {
+      const surviving = fresh.snapshots.filter((snap) => !removedSubIds.has(snap.header.id) || failedSub.has(snap.header.id))
+      if (surviving.length <= MAX_REFERENCE_SESSIONS) {
+        const indexed = await indexRemainingSessions(ctx, surviving, report.warnings)
+        if (!indexed.unreadable) {
+          for (const att of sub.attachments.values()) {
+            if (deletedAttachments.has(att.id) || indexed.referenced.has(att.id)) continue
+            if (!/^sha256:[0-9a-f]{64}$/i.test(att.id)) continue
+            try {
+              const rem = await removeAttachment(att)
+              if (rem.removed) {
+                deletedAttachments.add(att.id)
+                byCategory.orphanSubagents.bytes += rem.bytes
+              }
+            } catch (error) {
+              report.errors.push({ scope: 'orphanSubagents', id: att.id, message: formatError(error) })
+            }
+          }
+        }
+      }
+    }
+    if (removedSubIds.size > 0 && typeof ctx.sessionQuery.searchSessions === 'function') {
+      Promise.resolve()
+        .then(() => ctx.sessionQuery.searchSessions({ query: 'session-cleaner', limit: 1 }))
+        .catch(() => {})
+    }
+  }
+
+  if (requestedCategories.includes('orphanCheckpoints')) {
+    const dir = join(homeDirectory(), 'storages', 'session_projcache', 'sessions')
+    const storageRoot = join(homeDirectory(), 'storages')
+    for (const item of fresh.data.orphanCheckpoints.items) {
+      try {
+        if (!samePath(dirname(item.path), dir) || await hasSymlinkAncestor(item.path, storageRoot)) {
+          throw new Error('refusing to delete checkpoint outside session_projcache')
+        }
+        const info = await lstatSafe(item.path)
+        if (info === undefined || info.isSymbolicLink() || !info.isFile()) continue
+        await unlink(item.path)
+        byCategory.orphanCheckpoints.removed += 1
+        byCategory.orphanCheckpoints.bytes += info.size
+      } catch (error) {
+        report.errors.push({ scope: 'orphanCheckpoints', id: item.path, message: formatError(error) })
+      }
+    }
+  }
+
+  if (requestedCategories.includes('orphanRewindSnapshots')) {
+    for (const rw of fresh.data.orphanRewindSnapshots.items) {
+      try {
+        const res = await removeRewindSnapshot(rw)
+        if (res.removed) {
+          byCategory.orphanRewindSnapshots.removed += 1
+          byCategory.orphanRewindSnapshots.bytes += res.bytes
+        } else {
+          byCategory.orphanRewindSnapshots.skipped += 1
+        }
+      } catch (error) {
+        report.errors.push({ scope: 'orphanRewindSnapshots', id: rw.directory, message: formatError(error) })
+      }
+    }
+  }
+
+  if (requestedCategories.includes('requestImageCache')) {
+    const root = join(homeDirectory(), 'cache', 'attachments', 'request-images')
+    const parentDirs = new Set()
+    for (const item of fresh.data.requestImageCache.items) {
+      try {
+        if (!isInside(item.path, root) || await hasSymlinkAncestor(item.path, root)) {
+          throw new Error('refusing to delete request-image cache entry outside cache root')
+        }
+        const info = await lstatSafe(item.path)
+        if (info === undefined || info.isSymbolicLink() || !info.isFile()) continue
+        await unlink(item.path)
+        byCategory.requestImageCache.removed += 1
+        byCategory.requestImageCache.bytes += info.size
+        parentDirs.add(dirname(item.path))
+      } catch (error) {
+        report.errors.push({ scope: 'requestImageCache', id: item.path, message: formatError(error) })
+      }
+    }
+    for (const dir of [...parentDirs].sort((a, b) => b.length - a.length)) {
+      if (!samePath(dir, root) && isInside(dir, root)) {
+        try {
+          await rmdir(dir)
+        } catch {
+          /* directory still holds entries */
+        }
+      }
+    }
+  }
+
+  if (requestedCategories.includes('staleTempDirs')) {
+    let activeSpillRoot
+    try {
+      const spill = typeof ctx.get === 'function' ? ctx.get('spillStore') : undefined
+      if (spill !== undefined && typeof spill.root === 'string' && isAbsolute(spill.root)) activeSpillRoot = resolve(spill.root)
+    } catch {
+      activeSpillRoot = undefined
+    }
+    for (const item of fresh.data.staleTempDirs.items) {
+      try {
+        if (
+          !samePath(dirname(item.path), item.base) ||
+          !STALE_TEMP_PREFIX_RE.test(basename(item.path)) ||
+          (activeSpillRoot !== undefined && samePath(item.path, activeSpillRoot)) ||
+          await hasSymlinkAncestor(item.path, item.base)
+        ) {
+          throw new Error('refusing to remove temp directory outside verified temp scope')
+        }
+        if (!(await isRealDirectory(item.path))) continue
+        const bytes = await sizeOfDirectory(item.path)
+        await rm(item.path, { recursive: true, force: false, maxRetries: 3 })
+        byCategory.staleTempDirs.removed += 1
+        byCategory.staleTempDirs.bytes += bytes
+      } catch (error) {
+        report.errors.push({ scope: 'staleTempDirs', id: item.path, message: formatError(error) })
+      }
+    }
+  }
+
+  if (requestedCategories.includes('legacyJournals')) {
+    const home = homeDirectory()
+    for (const item of fresh.data.legacyJournals.items) {
+      try {
+        if (!samePath(dirname(item.path), home) || await hasSymlinkAncestor(item.path, home)) {
+          throw new Error('refusing to delete legacy journal outside DSH_HOME')
+        }
+        const info = await lstatSafe(item.path)
+        if (info === undefined || info.isSymbolicLink()) continue
+        if (item.kind === 'file' && info.isFile()) {
+          await unlink(item.path)
+          byCategory.legacyJournals.removed += 1
+          byCategory.legacyJournals.bytes += info.size
+        } else if (item.kind === 'dir' && info.isDirectory()) {
+          const bytes = await sizeOfDirectory(item.path)
+          await rm(item.path, { recursive: true, force: false, maxRetries: 3 })
+          byCategory.legacyJournals.removed += 1
+          byCategory.legacyJournals.bytes += bytes
+        }
+      } catch (error) {
+        report.errors.push({ scope: 'legacyJournals', id: item.path, message: formatError(error) })
+      }
+    }
+  }
+
+  for (const key of ORPHAN_CATEGORIES) {
+    report.removedItems += byCategory[key].removed
+    report.freedBytes += byCategory[key].bytes
   }
 
   completePlanToken(tokenRecord)
@@ -1797,9 +2896,40 @@ async function readJsonBody(req) {
   }
 }
 
+function checkRequestAuth(ctx, req, peer) {
+  /* Harness >= 0.2.2-rc.5 authenticates `auth: 'required'` routes in webServer
+     via `webserver/authorize` and supplies the admitted Peer as the 3rd arg. */
+  if (peer !== undefined && peer !== null) return undefined
+  const conn = ctx.connection
+  if (conn !== undefined && conn !== null) {
+    if (typeof conn.admit === 'function') {
+      let url
+      try {
+        url = new URL(req.url ?? ROUTE_PATH, 'http://localhost').href
+      } catch {
+        url = `http://localhost${ROUTE_PATH}`
+      }
+      const admission = conn.admit({
+        headers: req.headers,
+        method: req.method,
+        url,
+        transport: 'http',
+        socket: req.socket,
+      })
+      return admission !== undefined && admission !== null && typeof admission.rejection === 'number'
+        ? admission.rejection
+        : undefined
+    }
+    if (typeof conn.requestRejection === 'function') {
+      return conn.requestRejection(req)
+    }
+  }
+  return 403
+}
+
 export function apply(ctx) {
-  const handler = async (req, res) => {
-    const rejection = ctx.connection.requestRejection(req)
+  const handler = async (req, res, peer) => {
+    const rejection = checkRequestAuth(ctx, req, peer)
     if (rejection !== undefined) {
       res.statusCode = rejection
       res.end()
@@ -1832,12 +2962,34 @@ export function apply(ctx) {
         return
       }
       if (op === 'delete') {
-        const tokenRecord = claimPlanToken(body.confirmToken)
+        const tokenRecord = claimToken(planTokens, body.confirmToken)
         try {
           const value = await withDeletionLock(async () => {
             const release = await acquireCleanupLock('session-cleanup')
             try {
               return await executeDeletion(ctx, body, tokenRecord)
+            } finally {
+              await release()
+            }
+          })
+          sendJson(res, 200, { ok: true, value })
+        } catch (error) {
+          releasePlanToken(tokenRecord)
+          throw error
+        }
+        return
+      }
+      if (op === 'scan-orphans') {
+        sendJson(res, 200, { ok: true, value: await scanOrphans(ctx) })
+        return
+      }
+      if (op === 'clean-orphans') {
+        const tokenRecord = claimToken(orphanPlanTokens, body.confirmToken)
+        try {
+          const value = await withDeletionLock(async () => {
+            const release = await acquireCleanupLock('orphan-cleanup')
+            try {
+              return await cleanOrphans(ctx, body, tokenRecord)
             } finally {
               await release()
             }
@@ -1863,6 +3015,7 @@ export function apply(ctx) {
   ctx.effect(() => ctx.webServer.register({
     kind: 'exact',
     path: ROUTE_PATH,
+    auth: 'required',
     handler,
   }), `session-cleaner: POST ${ROUTE_PATH}`)
 

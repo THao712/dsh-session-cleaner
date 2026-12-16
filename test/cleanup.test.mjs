@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
+import { execFile } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import {
   access,
@@ -12,10 +13,32 @@ import {
   writeFile,
 } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { Readable } from 'node:stream'
+import { promisify } from 'node:util'
 import vm from 'node:vm'
 import { apply } from '../index.js'
+
+const execFileAsync = promisify(execFile)
+
+async function gitCmd(cwd, args, options = {}) {
+  const result = await execFileAsync('git', ['-C', cwd, ...args], {
+    windowsHide: true,
+    encoding: 'utf8',
+    env: {
+      ...process.env,
+      GIT_TERMINAL_PROMPT: '0',
+      GIT_CONFIG_GLOBAL: process.platform === 'win32' ? 'nul' : '/dev/null',
+      GIT_CONFIG_SYSTEM: process.platform === 'win32' ? 'nul' : '/dev/null',
+      GIT_AUTHOR_NAME: 'Test User',
+      GIT_AUTHOR_EMAIL: 'test@example.com',
+      GIT_COMMITTER_NAME: 'Test User',
+      GIT_COMMITTER_EMAIL: 'test@example.com',
+    },
+    ...options,
+  })
+  return (result.stdout ?? '').trim()
+}
 
 let sequence = 0
 function nextId() {
@@ -71,7 +94,14 @@ async function makeHarness(options = {}) {
   if (options.spillRoot === true) {
     spillRoot = join(root, 'spill-root')
     await mkdir(spillRoot, { recursive: true })
+  } else if (typeof options.spillRootPath === 'string') {
+    spillRoot = options.spillRootPath
+    await mkdir(spillRoot, { recursive: true })
   }
+
+  const inheritedCounts = options.inheritedCounts ?? new Map()
+  const workingDirs = options.workingDirs ?? new Map()
+  const agentStatuses = options.agentStatuses ?? new Map()
 
   const workspace = {
     id: 'workspace-1',
@@ -98,28 +128,52 @@ async function makeHarness(options = {}) {
     effect(fn) { return fn() },
     get(serviceName) {
       if (serviceName === 'spillStore' && spillRoot !== undefined) return { root: spillRoot }
+      if (serviceName === 'workingDirectory' && workingDirs.size > 0) {
+        return { get(sessionObj) { return workingDirs.get(sessionObj?.id) } }
+      }
       return undefined
     },
     webServer: { register(value) { route = value; return () => {} } },
-    connection: {
-      requestRejection(req) {
-        return typeof options.requestRejection === 'function' ? options.requestRejection(req) : undefined
-      },
-    },
-    sessionPersistence: {
-      root: join(home, 'sessions'),
-      async list() { return snapshots },
-      async open(sessionId) {
-        if (openErrorIds.has(sessionId)) throw new Error('simulated unreadable log')
-        return {
-          async read(offset, length) {
-            const list = eventsById.get(sessionId) ?? []
-            return { events: list.slice(offset, offset + length), eventState: 'detached' }
-          },
-          async close() {},
+    connection: options.connection ?? {
+      admit(request) {
+        if (typeof options.requestRejection === 'function') {
+          const code = options.requestRejection(request)
+          if (code !== undefined) return { rejection: code }
         }
+        return { peer: { principal: { kind: 'owner' } } }
       },
     },
+    sessionPersistence: options.sqlitePersistence === true
+      ? new (class SqliteSessionPersistence {
+          constructor() { this.root = join(home, 'sessions') }
+          async list() { return snapshots }
+          async open(sessionId) {
+            if (openErrorIds.has(sessionId)) throw new Error('simulated unreadable log')
+            return {
+              inheritedEventCount: inheritedCounts.get(sessionId) ?? 0,
+              async read(offset, length) {
+                const list = eventsById.get(sessionId) ?? []
+                return { events: list.slice(offset, offset + length), eventState: 'detached' }
+              },
+              async close() {},
+            }
+          }
+        })()
+      : {
+          root: join(home, 'sessions'),
+          async list() { return snapshots },
+          async open(sessionId) {
+            if (openErrorIds.has(sessionId)) throw new Error('simulated unreadable log')
+            return {
+              inheritedEventCount: inheritedCounts.get(sessionId) ?? 0,
+              async read(offset, length) {
+                const list = eventsById.get(sessionId) ?? []
+                return { events: list.slice(offset, offset + length), eventState: 'detached' }
+              },
+              async close() {},
+            }
+          },
+        },
     sessionQuery: {
       async readTitleSnapshots(ids) {
         return ids.map((sessionId) => ({
@@ -142,6 +196,7 @@ async function makeHarness(options = {}) {
     sessions: { get(sessionId) { return liveById.get(sessionId) } },
     agents: {
       get(sessionId) {
+        if (agentStatuses.has(sessionId)) return { id: sessionId, status: agentStatuses.get(sessionId) }
         return options.agentStatus === undefined ? undefined : { id: sessionId, status: options.agentStatus }
       },
     },
@@ -153,10 +208,12 @@ async function makeHarness(options = {}) {
   }
   apply(ctx)
   assert.equal(route.path, '/dsh-session-cleaner/api')
+  assert.equal(route.auth, 'required')
 
-  async function rawCall({ method = 'POST', contentType = 'application/json', body = '{}', headers = {} } = {}) {
+  async function rawCall({ method = 'POST', contentType = 'application/json', body = '{}', headers = {}, peer } = {}) {
     const req = Readable.from([Buffer.from(body)])
     req.method = method
+    req.url = '/dsh-session-cleaner/api'
     req.headers = contentType === null ? { ...headers } : { 'content-type': contentType, ...headers }
     let result = ''
     const res = {
@@ -165,7 +222,7 @@ async function makeHarness(options = {}) {
       setHeader() {},
       end(value) { result = value ?? ''; this.headersSent = true },
     }
-    await route.handler(req, res)
+    await route.handler(req, res, peer)
     return { statusCode: res.statusCode, text: result, json: result ? JSON.parse(result) : null }
   }
 
@@ -989,6 +1046,35 @@ test('session cleaner v2 regressions', async (t) => {
     } finally {
       await harness.cleanup()
     }
+
+    // Harness >= 0.2.2-rc.5: admitted peer passed as 3rd argument without requestRejection
+    const peerHarness = await makeHarness({ connection: {} })
+    try {
+      const denied = await peerHarness.rawCall({ body: JSON.stringify({ op: 'list' }) })
+      assert.equal(denied.statusCode, 403)
+      const allowed = await peerHarness.rawCall({
+        body: JSON.stringify({ op: 'list' }),
+        peer: { principal: { kind: 'owner' } },
+      })
+      assert.equal(allowed.statusCode, 200)
+      assert.equal(allowed.json.ok, true)
+    } finally {
+      await peerHarness.cleanup()
+    }
+
+    // Legacy Harness: requestRejection fallback
+    const legacyHarness = await makeHarness({
+      connection: { requestRejection: (req) => (req.headers['x-reject'] ? 403 : undefined) },
+    })
+    try {
+      const denied = await legacyHarness.rawCall({ headers: { 'x-reject': '1' }, body: JSON.stringify({ op: 'list' }) })
+      assert.equal(denied.statusCode, 403)
+      const allowed = await legacyHarness.rawCall({ body: JSON.stringify({ op: 'list' }) })
+      assert.equal(allowed.statusCode, 200)
+      assert.equal(allowed.json.ok, true)
+    } finally {
+      await legacyHarness.cleanup()
+    }
   })
 
   await t.test('sidebar context menu shows permanent delete only on archived Sessions', async () => {
@@ -1087,5 +1173,611 @@ test('session cleaner v2 regressions', async (t) => {
     const runningItems = registeredMenu.resolve({ sessionId: runningArchivedId, displayTitle: 'Running archived' })
     assert.equal(runningItems.length, 1)
     assert.equal(runningItems[0].disabled, true)
+
+    // Settings CleanupPage (with OrphanMaintenanceCard) renders without throwing
+    const settingsSlot = registeredSlots.find((entry) => entry.meta.name === 'settings.section')
+    assert.ok(settingsSlot)
+    const renderedTree = settingsSlot.component()
+    assert.ok(Array.isArray(renderedTree))
+  })
+
+  await t.test('cascades descendant subagent Sessions without deleting user forks, and protects shared artifacts', async () => {
+    const parentId = nextId()
+    const sub1Id = nextId()
+    const sub2Id = nextId()
+    const forkId = nextId()
+    const treeOnlyDigest = 'b'.repeat(64)
+    const sub2OnlyDigest = 'c'.repeat(64)
+    const sharedForkDigest = 'd'.repeat(64)
+
+    const harness = await makeHarness({
+      id: parentId,
+      spillRoot: true,
+      sessionIds: [parentId, forkId],
+      archivedIds: [parentId],
+      snapshots: [
+        { header: { id: parentId, cwd: tmpdir(), createdAt: Date.now() - 600000 }, revision: 'r1', sizeBytes: 100 },
+        { header: { id: sub1Id, cwd: tmpdir(), createdAt: Date.now() - 590000, origin: 'subagent', parentSession: parentId }, revision: 'r2', sizeBytes: 50 },
+        { header: { id: sub2Id, cwd: tmpdir(), createdAt: Date.now() - 580000, origin: 'subagent', parentSession: sub1Id }, revision: 'r3', sizeBytes: 40 },
+        { header: { id: forkId, cwd: tmpdir(), createdAt: Date.now() - 570000, origin: 'user', parentSession: parentId }, revision: 'r4', sizeBytes: 80 },
+      ],
+      eventsById: new Map([
+        [parentId, [attachmentEvent(`sha256:${treeOnlyDigest}`), attachmentEvent(`sha256:${sharedForkDigest}`)]],
+        [sub1Id, [attachmentEvent(`sha256:${treeOnlyDigest}`)]],
+        [sub2Id, [attachmentEvent(`sha256:${sub2OnlyDigest}`)]],
+        [forkId, [attachmentEvent(`sha256:${sharedForkDigest}`)]],
+      ]),
+    })
+
+    // Ensure log directories exist on disk for subagents and fork too
+    for (const sid of [sub1Id, sub2Id, forkId]) {
+      const dir = join(harness.home, 'sessions', '--test--', sid)
+      await mkdir(dir, { recursive: true })
+      await writeFile(join(dir, 'session.v4.jsonl.zstd'), 'sub-or-fork-log')
+      harness.sessionDirs.set(sid, dir)
+    }
+
+    try {
+      const makeObj = async (digest) => {
+        const dir = join(harness.home, 'attachments', 'v1', 'objects', digest.slice(0, 2))
+        await mkdir(dir, { recursive: true })
+        const file = join(dir, digest)
+        await writeFile(file, 'blob')
+        return file
+      }
+      const treeOnlyObj = await makeObj(treeOnlyDigest)
+      const sub2OnlyObj = await makeObj(sub2OnlyDigest)
+      const sharedForkObj = await makeObj(sharedForkDigest)
+
+      const sub1Spill = join(harness.spillRoot, spillHashDir(sub1Id))
+      await mkdir(sub1Spill, { recursive: true })
+      await writeFile(join(sub1Spill, 'out.log'), 'sub1-spill')
+
+      const projDir = join(harness.home, 'storages', 'session_projcache', 'sessions')
+      await mkdir(projDir, { recursive: true })
+      await writeFile(join(projDir, `${sub2Id}.json`), '{"sub":2}')
+
+      const list = await harness.call('list')
+      assert.equal(list.ok, true)
+      assert.equal(list.value.sessions[0].subagentCount, 2)
+      assert.equal(list.value.sessions[0].subagentBytes, 90)
+
+      const prepared = await harness.call('prepare', { ids: [parentId] })
+      assert.equal(prepared.ok, true)
+      assert.deepEqual(prepared.value.subagents.map((s) => s.id).sort(), [sub1Id, sub2Id].sort())
+      assert.equal(prepared.value.subagents.some((s) => s.id === forkId), false)
+
+      const attById = new Map(prepared.value.attachments.map((a) => [a.id, a]))
+      assert.equal(attById.get(`sha256:${treeOnlyDigest}`).deletable, true)
+      assert.equal(attById.get(`sha256:${sub2OnlyDigest}`).deletable, true)
+      assert.equal(attById.get(`sha256:${sharedForkDigest}`).deletable, false)
+
+      const deleted = await harness.call('delete', {
+        ids: [parentId],
+        confirmToken: prepared.value.confirmToken,
+        confirmed: true,
+      })
+      assert.equal(deleted.ok, true)
+      assert.equal(deleted.value.sessions.removed, 1)
+      assert.equal(deleted.value.subagents.removed, 2)
+      assert.equal(deleted.value.attachments.removed, 2)
+      assert.equal(deleted.value.attachments.skipped, 1)
+      assert.equal(deleted.value.spills.removed, 1)
+
+      await assert.rejects(access(harness.sessionDir), /ENOENT/)
+      await assert.rejects(access(harness.sessionDirs.get(sub1Id)), /ENOENT/)
+      await assert.rejects(access(harness.sessionDirs.get(sub2Id)), /ENOENT/)
+      await assert.rejects(access(join(projDir, `${sub2Id}.json`)), /ENOENT/)
+      await assert.rejects(access(treeOnlyObj), /ENOENT/)
+      await assert.rejects(access(sub2OnlyObj), /ENOENT/)
+      await assert.rejects(access(sub1Spill), /ENOENT/)
+
+      // User fork and its shared attachment remain completely untouched
+      await access(harness.sessionDirs.get(forkId))
+      await access(sharedForkObj)
+    } finally {
+      await harness.cleanup()
+    }
+  })
+
+  await t.test('running subagent blocks parent deletion, and parent log failure skips deleting subagents', async () => {
+    const parentId = nextId()
+    const subId = nextId()
+    const runningHarness = await makeHarness({
+      id: parentId,
+      sessionIds: [parentId],
+      archivedIds: [parentId],
+      snapshots: [
+        { header: { id: parentId, cwd: tmpdir(), createdAt: Date.now() - 2000 }, revision: 'r1' },
+        { header: { id: subId, cwd: tmpdir(), createdAt: Date.now() - 1000, origin: 'subagent', parentSession: parentId }, revision: 'r2' },
+      ],
+      agentStatuses: new Map([[subId, 'running']]),
+    })
+    try {
+      const prepared = await runningHarness.call('prepare', { ids: [parentId] })
+      assert.equal(prepared.ok, false)
+      assert.equal(prepared.error.code, 'session-live')
+    } finally {
+      await runningHarness.cleanup()
+    }
+
+    const failParentHarness = await makeHarness({
+      id: parentId,
+      sessionIds: [parentId],
+      archivedIds: [parentId],
+      snapshots: [
+        { header: { id: parentId, cwd: tmpdir(), createdAt: Date.now() - 2000 }, revision: 'r1' },
+        { header: { id: subId, cwd: tmpdir(), createdAt: Date.now() - 1000, origin: 'subagent', parentSession: parentId }, revision: 'r2' },
+      ],
+    })
+    const subDir = join(failParentHarness.home, 'sessions', '--test--', subId)
+    await mkdir(subDir, { recursive: true })
+    await writeFile(join(subDir, 'session.v4.jsonl.zstd'), 'sub-log')
+    try {
+      const prepared = await failParentHarness.call('prepare', { ids: [parentId] })
+      assert.equal(prepared.ok, true)
+      await withTestHooks({
+        fsError: fsErrorFor('rm', failParentHarness.sessionDir, 'EACCES'),
+      }, async () => {
+        const deleted = await failParentHarness.call('delete', {
+          ids: [parentId],
+          confirmToken: prepared.value.confirmToken,
+          confirmed: true,
+        })
+        assert.equal(deleted.ok, true)
+        assert.equal(deleted.value.sessions.removed, 0)
+        assert.equal(deleted.value.subagents.removed, 0)
+      })
+      await access(failParentHarness.sessionDir)
+      await access(subDir)
+    } finally {
+      await failParentHarness.cleanup()
+    }
+  })
+
+  await t.test('rewind snapshots are deleted with Session/subagent and symlinked rewind dirs are skipped', async (t) => {
+    const parentId = nextId()
+    const subId = nextId()
+    const harness = await makeHarness({
+      id: parentId,
+      sessionIds: [parentId],
+      archivedIds: [parentId],
+      snapshots: [
+        { header: { id: parentId, cwd: tmpdir(), createdAt: Date.now() - 2000 }, revision: 'r1' },
+        { header: { id: subId, cwd: tmpdir(), createdAt: Date.now() - 1000, origin: 'subagent', parentSession: parentId }, revision: 'r2' },
+      ],
+    })
+    const subDir = join(harness.home, 'sessions', '--test--', subId)
+    await mkdir(subDir, { recursive: true })
+    await writeFile(join(subDir, 'session.v4.jsonl.zstd'), 'sub')
+    const rewindRoot = join(harness.home, 'rewind-snapshots')
+    const parentRewind = join(rewindRoot, parentId)
+    const subRewind = join(rewindRoot, subId)
+    await mkdir(join(parentRewind, 'versions'), { recursive: true })
+    await mkdir(join(subRewind, 'versions'), { recursive: true })
+    await writeFile(join(parentRewind, 'versions', 'snap1'), 'v1')
+    await writeFile(join(subRewind, 'versions', 'snap2'), 'v2')
+    try {
+      const prepared = await harness.call('prepare', { ids: [parentId] })
+      assert.equal(prepared.ok, true)
+      assert.equal(prepared.value.rewindSnapshots.length, 2)
+      assert.equal(prepared.value.totals.rewindBytes, 4)
+
+      const deleted = await harness.call('delete', {
+        ids: [parentId],
+        confirmToken: prepared.value.confirmToken,
+        confirmed: true,
+      })
+      assert.equal(deleted.ok, true)
+      assert.equal(deleted.value.rewind.removed, 2)
+      assert.equal(deleted.value.rewind.bytes, 4)
+      await assert.rejects(access(parentRewind), /ENOENT/)
+      await assert.rejects(access(subRewind), /ENOENT/)
+    } finally {
+      await harness.cleanup()
+    }
+
+    const outside = await mkdtemp(join(tmpdir(), 'dsh-rewind-link-'))
+    const linkHarness = await makeHarness()
+    const linkRewindRoot = join(linkHarness.home, 'rewind-snapshots')
+    await mkdir(linkRewindRoot, { recursive: true })
+    await writeFile(join(outside, 'keep.txt'), 'secret')
+    try {
+      await symlink(outside, join(linkRewindRoot, linkHarness.id), process.platform === 'win32' ? 'junction' : 'dir')
+    } catch {
+      await linkHarness.cleanup()
+      await rm(outside, { recursive: true, force: true })
+      t.skip('symlink/junction creation is unavailable')
+      return
+    }
+    try {
+      const prepared = await linkHarness.call('prepare', { ids: [linkHarness.id] })
+      assert.equal(prepared.ok, true)
+      assert.equal(prepared.value.rewindSnapshots.length, 0)
+      assert.equal(prepared.value.warnings.some((w) => /symlink or junction/.test(w)), true)
+      await access(join(outside, 'keep.txt'))
+    } finally {
+      await linkHarness.cleanup()
+      await rm(outside, { recursive: true, force: true })
+    }
+  })
+
+  await t.test('clean Git worktree and temporary dsh-* branch are removed with empty pool cleanup while repo .git stays intact', async () => {
+    const id = nextId()
+    const harness = await makeHarness({ id })
+    const repoPath = join(harness.root, 'project-repo')
+    await mkdir(join(repoPath, 'src'), { recursive: true })
+    await writeFile(join(repoPath, 'src', 'app.js'), 'export const ok = true\n')
+
+    await gitCmd(repoPath, ['init'])
+    await gitCmd(repoPath, ['add', '.'])
+    await gitCmd(repoPath, ['commit', '-m', 'init'])
+    const baseCommit = await gitCmd(repoPath, ['rev-parse', 'HEAD'])
+
+    const poolDir = join(repoPath, '.agents', 'worktrees')
+    const wtDir = join(poolDir, 'dsh-test-clean')
+    await mkdir(poolDir, { recursive: true })
+    await writeFile(join(poolDir, '.gitignore'), '*\n')
+    await gitCmd(repoPath, ['worktree', 'add', '-b', 'dsh-test-clean', wtDir, 'HEAD'])
+
+    const harness2 = await makeHarness({
+      id,
+      workspacePath: repoPath,
+      eventsById: new Map([
+        [id, [{
+          type: 'plugin:record',
+        }, {
+          type: 'plugin:worktree/created',
+          ignorable: true,
+          seq: 1,
+          time: Date.now(),
+          data: {
+            path: wtDir,
+            branch: 'dsh-test-clean',
+            baseCommit,
+            repositoryRoot: repoPath,
+          },
+        }]],
+      ]),
+      snapshots: [{ header: { id, cwd: wtDir, createdAt: Date.now() - 5000 }, revision: 'r1', sizeBytes: 64 }],
+    })
+    try {
+      const prepared = await harness2.call('prepare', { ids: [id] })
+      assert.equal(prepared.ok, true)
+      assert.equal(prepared.value.worktrees.length, 1)
+      assert.equal(prepared.value.worktrees[0].status, 'clean')
+      assert.equal(prepared.value.worktrees[0].deletableByDefault, true)
+      assert.equal(prepared.value.worktrees[0].branchDeletableByDefault, true)
+
+      const deleted = await harness2.call('delete', {
+        ids: [id],
+        confirmToken: prepared.value.confirmToken,
+        confirmed: true,
+      })
+      assert.equal(deleted.ok, true)
+      assert.equal(deleted.value.worktrees.removed, 1)
+      assert.equal(deleted.value.worktrees.branchesRemoved, 1)
+      assert.equal(deleted.value.worktrees.pruned, 1)
+
+      await assert.rejects(access(wtDir), /ENOENT/)
+      await assert.rejects(access(join(repoPath, '.agents')), /ENOENT/)
+      const branchList = await gitCmd(repoPath, ['branch', '--list', 'dsh-test-clean'])
+      assert.equal(branchList, '')
+      const wtList = await gitCmd(repoPath, ['worktree', 'list', '--porcelain'])
+      assert.equal(wtList.includes('dsh-test-clean'), false)
+
+      // Primary repository .git and deliverables stay completely intact
+      await access(join(repoPath, '.git'))
+      assert.equal(await readFile(join(repoPath, 'src', 'app.js'), 'utf8'), 'export const ok = true\n')
+    } finally {
+      await harness2.cleanup()
+      await harness.cleanup()
+    }
+  })
+
+  await t.test('dirty worktree and unmerged branch require forceDirtyWorktrees; shared and inherited worktrees are protected', async () => {
+    const id = nextId()
+    const survivorId = nextId()
+    const inheritedId = nextId()
+    const harness = await makeHarness({ id })
+    const repoPath = join(harness.root, 'dirty-repo')
+    await mkdir(repoPath, { recursive: true })
+    await writeFile(join(repoPath, 'README.md'), 'root\n')
+    await gitCmd(repoPath, ['init'])
+    await gitCmd(repoPath, ['add', '.'])
+    await gitCmd(repoPath, ['commit', '-m', 'init'])
+    const baseCommit = await gitCmd(repoPath, ['rev-parse', 'HEAD'])
+
+    const dirtyWt = join(repoPath, '.agents', 'worktrees', 'dsh-dirty')
+    const sharedWt = join(repoPath, '.agents', 'worktrees', 'dsh-shared')
+    const inheritedWt = join(repoPath, '.agents', 'worktrees', 'dsh-inherited')
+    await mkdir(dirname(dirtyWt), { recursive: true })
+    await gitCmd(repoPath, ['worktree', 'add', '-b', 'dsh-dirty', dirtyWt, 'HEAD'])
+    await gitCmd(repoPath, ['worktree', 'add', '-b', 'dsh-shared', sharedWt, 'HEAD'])
+    await gitCmd(repoPath, ['worktree', 'add', '-b', 'dsh-inherited', inheritedWt, 'HEAD'])
+
+    // Make unmerged commit + untracked file inside dsh-dirty
+    await writeFile(join(dirtyWt, 'feature.txt'), 'committed change\n')
+    await gitCmd(dirtyWt, ['add', 'feature.txt'])
+    await gitCmd(dirtyWt, ['commit', '-m', 'unmerged work'])
+    await writeFile(join(dirtyWt, 'draft.txt'), 'untracked work\n')
+
+    const makeWtEvent = (seq, path, branch) => ({
+      type: 'plugin:worktree/created',
+      ignorable: true,
+      seq,
+      time: Date.now(),
+      data: { path, branch, baseCommit, repositoryRoot: repoPath },
+    })
+
+    const h2 = await makeHarness({
+      id,
+      workspacePath: repoPath,
+      sessionIds: [id, survivorId, inheritedId],
+      archivedIds: [id, inheritedId],
+      snapshots: [
+        { header: { id, cwd: repoPath, createdAt: Date.now() - 3000 }, revision: 'r1' },
+        { header: { id: survivorId, cwd: repoPath, createdAt: Date.now() - 2000 }, revision: 'r2' },
+        { header: { id: inheritedId, cwd: repoPath, createdAt: Date.now() - 1000, origin: 'user', parentSession: id }, revision: 'r3' },
+      ],
+      inheritedCounts: new Map([[inheritedId, 2]]),
+      eventsById: new Map([
+        [id, [makeWtEvent(0, dirtyWt, 'dsh-dirty'), makeWtEvent(1, sharedWt, 'dsh-shared')]],
+        [survivorId, [{ type: 'plugin:worktree/entered', ignorable: true, seq: 0, time: Date.now(), data: { path: sharedWt, repositoryRoot: repoPath } }]],
+        [inheritedId, [makeWtEvent(0, inheritedWt, 'dsh-inherited')]],
+      ]),
+    })
+    try {
+      // 1. Default delete preserves dirty checkout, unmerged branch, and shared worktree
+      const prepDefault = await h2.call('prepare', { ids: [id] })
+      assert.equal(prepDefault.ok, true)
+      const byPath = new Map(prepDefault.value.worktrees.map((w) => [w.branch, w]))
+      assert.equal(byPath.get('dsh-dirty').status, 'dirty')
+      assert.equal(byPath.get('dsh-dirty').deletableByDefault, false)
+      assert.equal(byPath.get('dsh-dirty').requiresForce, true)
+      assert.equal(byPath.get('dsh-dirty').branchRequiresForce, true)
+      assert.equal(byPath.get('dsh-shared').status, 'shared')
+
+      const delDefault = await h2.call('delete', {
+        ids: [id],
+        confirmToken: prepDefault.value.confirmToken,
+        confirmed: true,
+        forceDirtyWorktrees: false,
+      })
+      assert.equal(delDefault.ok, true)
+      assert.equal(delDefault.value.worktrees.removed, 0)
+      assert.equal(delDefault.value.worktrees.skipped, 2)
+      await access(join(dirtyWt, 'draft.txt'))
+      assert.notEqual(await gitCmd(repoPath, ['branch', '--list', 'dsh-dirty']), '')
+      await access(sharedWt)
+
+      // 2. Re-archive id & retry with forceDirtyWorktrees: true -> removes dirtyWt + branch, keeps sharedWt!
+      h2.archived.add(id)
+      const prepForce = await h2.call('prepare', { ids: [id] })
+      const delForce = await h2.call('delete', {
+        ids: [id],
+        confirmToken: prepForce.value.confirmToken,
+        confirmed: true,
+        forceDirtyWorktrees: true,
+      })
+      assert.equal(delForce.ok, true)
+      assert.equal(delForce.value.worktrees.removed, 1)
+      assert.equal(delForce.value.worktrees.branchesRemoved, 1)
+      assert.equal(delForce.value.worktrees.skipped, 1)
+      await assert.rejects(access(dirtyWt), /ENOENT/)
+      assert.equal(await gitCmd(repoPath, ['branch', '--list', 'dsh-dirty']), '')
+      await access(sharedWt)
+
+      // 3. Deleting inherited fork does NOT delete inheritedWt (seq 0 < inheritedEventCount 2)
+      const prepInh = await h2.call('prepare', { ids: [inheritedId] })
+      assert.equal(prepInh.ok, true)
+      assert.equal(prepInh.value.worktrees.length, 0)
+      const delInh = await h2.call('delete', {
+        ids: [inheritedId],
+        confirmToken: prepInh.value.confirmToken,
+        confirmed: true,
+        forceDirtyWorktrees: true,
+      })
+      assert.equal(delInh.ok, true)
+      await access(inheritedWt)
+    } finally {
+      await h2.cleanup()
+      await harness.cleanup()
+    }
+  })
+
+  await t.test('scan-orphans and clean-orphans clean only orphaned residuals and rebuildable caches', async () => {
+    const rootTemp = await mkdtemp(join(tmpdir(), 'dsh-cleaner-orphan-tmp-'))
+    const liveParentId = nextId()
+    const liveSubId = nextId()
+    const deadSubId = nextId()
+    const missingParentId = nextId()
+    const goneId = nextId()
+    const liveDigest = 'e'.repeat(64)
+    const orphanDigest = 'f'.repeat(64)
+    const deadSubDigest = '1'.repeat(64)
+    const activeSpill = join(rootTemp, 'dsh-spill-active')
+
+    const harness = await makeHarness({
+      id: liveParentId,
+      spillRootPath: activeSpill,
+      sessionIds: [liveParentId],
+      archivedIds: [liveParentId],
+      snapshots: [
+        { header: { id: liveParentId, cwd: tmpdir(), createdAt: Date.now() - 5000 }, revision: 'r1', sizeBytes: 50 },
+        { header: { id: liveSubId, cwd: tmpdir(), createdAt: Date.now() - 4000, origin: 'subagent', parentSession: liveParentId }, revision: 'r2', sizeBytes: 30 },
+        { header: { id: deadSubId, cwd: tmpdir(), createdAt: Date.now() - 3000, origin: 'subagent', parentSession: missingParentId }, revision: 'r3', sizeBytes: 40 },
+      ],
+      eventsById: new Map([
+        [liveParentId, [attachmentEvent(`sha256:${liveDigest}`)]],
+        [liveSubId, []],
+        [deadSubId, [attachmentEvent(`sha256:${deadSubDigest}`)]],
+      ]),
+    })
+
+    for (const sid of [liveSubId, deadSubId]) {
+      const sdir = join(harness.home, 'sessions', '--test--', sid)
+      await mkdir(sdir, { recursive: true })
+      await writeFile(join(sdir, 'session.v4.jsonl.zstd'), 'payload')
+      harness.sessionDirs.set(sid, sdir)
+    }
+
+    const projDir = join(harness.home, 'storages', 'session_projcache', 'sessions')
+    await mkdir(projDir, { recursive: true })
+    const orphanCp = join(projDir, `${goneId}.json`)
+    const liveCp = join(projDir, `${liveParentId}.json`)
+    await writeFile(orphanCp, 'stale-cp')
+    await writeFile(liveCp, 'live-cp')
+
+    const orphanRewind = join(harness.home, 'rewind-snapshots', goneId)
+    const liveRewind = join(harness.home, 'rewind-snapshots', liveSubId)
+    await mkdir(orphanRewind, { recursive: true })
+    await mkdir(liveRewind, { recursive: true })
+    await writeFile(join(orphanRewind, 'snap'), 'old-rewind')
+    await writeFile(join(liveRewind, 'snap'), 'keep-rewind')
+
+    const makeObj = async (digest) => {
+      const dir = join(harness.home, 'attachments', 'v1', 'objects', digest.slice(0, 2))
+      await mkdir(dir, { recursive: true })
+      const p = join(dir, digest)
+      await writeFile(p, 'att')
+      return p
+    }
+    const liveObj = await makeObj(liveDigest)
+    const orphanObj = await makeObj(orphanDigest)
+    const deadSubObj = await makeObj(deadSubDigest)
+
+    const reqImgFile = join(harness.home, 'cache', 'attachments', 'request-images', 'aa', 'variant.webp')
+    await mkdir(dirname(reqImgFile), { recursive: true })
+    await writeFile(reqImgFile, 'cached-img')
+
+    const staleSpill = join(rootTemp, 'dsh-spill-stale1')
+    const staleChanges = join(rootTemp, 'dsh-workspace-changes-stale1')
+    const freshSubproc = join(rootTemp, 'dsh-subprocess-fresh1')
+    await mkdir(staleSpill, { recursive: true })
+    await mkdir(staleChanges, { recursive: true })
+    await mkdir(freshSubproc, { recursive: true })
+    await writeFile(join(staleSpill, 'a.log'), 'stale1')
+    await writeFile(join(staleChanges, 'idx'), 'stale2')
+    await writeFile(join(freshSubproc, 'out.log'), 'fresh')
+    await writeFile(join(activeSpill, 'active.log'), 'active')
+    const oldTime = new Date(Date.now() - 48 * 3600 * 1000)
+    await utimes(join(staleSpill, 'a.log'), oldTime, oldTime)
+    await utimes(staleSpill, oldTime, oldTime)
+    await utimes(join(staleChanges, 'idx'), oldTime, oldTime)
+    await utimes(staleChanges, oldTime, oldTime)
+
+    const legacyFile = join(harness.home, 'session-cleaner-journal.json')
+    const legacyDir = join(harness.home, 'session-cleaner-journal-history')
+    await writeFile(legacyFile, '{"v":1}')
+    await mkdir(legacyDir, { recursive: true })
+    await writeFile(join(legacyDir, 'run.json'), '{}')
+
+    try {
+      await withTestHooks({
+        tempRoot: () => rootTemp,
+        staleTempAgeMs: () => 24 * 3600 * 1000,
+      }, async () => {
+        const scanned = await harness.call('scan-orphans')
+        assert.equal(scanned.ok, true)
+        const cats = scanned.value.categories
+        assert.equal(cats.orphanSubagents.count, 1)
+        assert.equal(cats.orphanCheckpoints.count, 1)
+        assert.equal(cats.orphanRewindSnapshots.count, 1)
+        assert.equal(cats.orphanAttachments.count, 1)
+        assert.equal(cats.orphanAttachments.verified, true)
+        assert.equal(cats.requestImageCache.count, 1)
+        assert.equal(cats.staleTempDirs.count, 2)
+        assert.equal(cats.legacyJournals.count, 2)
+
+        const cleaned = await harness.call('clean-orphans', {
+          categories: [
+            'orphanSubagents',
+            'orphanCheckpoints',
+            'orphanRewindSnapshots',
+            'orphanAttachments',
+            'requestImageCache',
+            'staleTempDirs',
+            'legacyJournals',
+          ],
+          confirmToken: scanned.value.confirmToken,
+          confirmed: true,
+        })
+        assert.equal(cleaned.ok, true)
+        assert.equal(cleaned.value.errors.length, 0)
+        assert.equal(cleaned.value.byCategory.orphanSubagents.removed, 1)
+        assert.equal(cleaned.value.byCategory.staleTempDirs.removed, 2)
+
+        // Reuse fails cleanly
+        const reused = await harness.call('clean-orphans', {
+          categories: ['legacyJournals'],
+          confirmToken: scanned.value.confirmToken,
+          confirmed: true,
+        })
+        assert.equal(reused.ok, false)
+        assert.equal(reused.error.code, 'plan-consumed')
+      })
+
+      // Orphan items + dead subagent's exclusive attachment are gone
+      await assert.rejects(access(harness.sessionDirs.get(deadSubId)), /ENOENT/)
+      await assert.rejects(access(orphanCp), /ENOENT/)
+      await assert.rejects(access(orphanRewind), /ENOENT/)
+      await assert.rejects(access(orphanObj), /ENOENT/)
+      await assert.rejects(access(deadSubObj), /ENOENT/)
+      await assert.rejects(access(reqImgFile), /ENOENT/)
+      await assert.rejects(access(staleSpill), /ENOENT/)
+      await assert.rejects(access(staleChanges), /ENOENT/)
+      await assert.rejects(access(legacyFile), /ENOENT/)
+      await assert.rejects(access(legacyDir), /ENOENT/)
+
+      // Active sessions, live subagent, live objects, fresh temp, active spillRoot remain untouched
+      await access(harness.sessionDir)
+      await access(harness.sessionDirs.get(liveSubId))
+      await access(liveCp)
+      await access(liveRewind)
+      await access(liveObj)
+      await access(join(freshSubproc, 'out.log'))
+      await access(join(activeSpill, 'active.log'))
+    } finally {
+      await harness.cleanup()
+      await rm(rootTemp, { recursive: true, force: true })
+    }
+  })
+
+  await t.test('SQLite persistence backend is rejected safely without mutating files', async () => {
+    const dbHarness = await makeHarness()
+    try {
+      const segDir = join(dbHarness.home, 'sessions', '.segments')
+      await mkdir(segDir, { recursive: true })
+      await writeFile(join(segDir, 'sessions.sqlite'), 'sqlite-placeholder')
+
+      const list = await dbHarness.call('list')
+      assert.equal(list.ok, true)
+      assert.equal(list.value.unsupportedBackend, 'sqlite')
+      assert.deepEqual(list.value.sessions, [])
+
+      const prepared = await dbHarness.call('prepare', { ids: [dbHarness.id] })
+      assert.equal(prepared.ok, false)
+      assert.equal(prepared.error.code, 'sqlite-backend-unsupported')
+
+      const scanned = await dbHarness.call('scan-orphans')
+      assert.equal(scanned.ok, false)
+      assert.equal(scanned.error.code, 'sqlite-backend-unsupported')
+    } finally {
+      await dbHarness.cleanup()
+    }
+
+    const ctorHarness = await makeHarness({ sqlitePersistence: true })
+    try {
+      const list = await ctorHarness.call('list')
+      assert.equal(list.ok, true)
+      assert.equal(list.value.unsupportedBackend, 'sqlite')
+
+      const prepared = await ctorHarness.call('prepare', { ids: [ctorHarness.id] })
+      assert.equal(prepared.ok, false)
+      assert.equal(prepared.error.code, 'sqlite-backend-unsupported')
+    } finally {
+      await ctorHarness.cleanup()
+    }
   })
 })

@@ -2,32 +2,45 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
-A lightweight DeepSeek Harness plugin for permanently deleting archived conversations — just like deleting a chat on the web. Delete individual archived chats directly from the sidebar `...` menu, or batch-clean them in **Settings → Session cleanup**. Both entry points share the exact same Host cleanup engine: thoroughly removing Harness-internal conversation data (Session logs, projection checkpoints, exclusive attachments, spilled tool output, and archive bookkeeping) while **leaving every workspace deliverable (code, PDFs, documents, and folders) completely untouched**.
+A lightweight DeepSeek Harness plugin for permanently deleting archived conversations — just like deleting a chat on the web. Delete individual archived chats directly from the sidebar `...` menu, batch-clean them in **Settings → Session cleanup**, or clean historical orphan residuals and rebuildable image caches. Both entry points share one Host cleanup engine that thoroughly removes Harness-internal data (Session logs, descendant subagents, projection checkpoints, rewind snapshots, clean Harness Git worktrees & temporary `dsh-*` branches, exclusive attachments, spilled tool output, and archive bookkeeping) while **leaving every workspace deliverable (code, PDFs, documents, main `.git` history, and folders) completely untouched**.
 
-一个精简的 DeepSeek Harness 插件：支持在侧边栏已归档对话的 **「…」菜单** 快捷删除，以及在 **设置 → 会话清理** 中批量删除；两者共用同一套清理引擎，彻底清除对话自身数据与缓存，**绝不触碰工作区内的代码、PDF、文档等任何产出文件**。
+一个精简的 DeepSeek Harness 插件：支持在侧边栏已归档对话的 **「…」菜单** 快捷删除、在 **设置 → 会话清理** 批量删除，以及按需清理历史孤儿残留与可重建图片缓存；所有入口共用同一套清理引擎，彻底清除对话自身数据与运行期 Git/快照痕迹，**绝不触碰工作区内的代码、PDF、文档与主仓库 `.git` 等任何产出**。
 
 ## 删除范围与产出保护
 
 对每个被删除的已归档会话，插件会彻底清理：
 
-1. **会话日志**：`<DSH_HOME>/sessions/<项目目录>/<会话ID>/`（当前与历史格式日志及锁文件，删空后顺带移除空的项目目录）。
+1. **会话日志与子代理子树**：`<DSH_HOME>/sessions/<项目目录>/<会话ID>/`（当前与历史格式日志及锁文件，删空后顺带移除空的项目目录），并自动级联清理该对话派生的全部 `origin === 'subagent'` 子孙子代理会话（不级联用户手动分叉的独立对话）。
 2. **投影检查点**：`<DSH_HOME>/storages/session_projcache/sessions/<会话ID>.json` 及 `.json.bak.*` 备份文件，并同步移除 `session_projcache` 存储域内存缓存。
-3. **仅被所选会话引用的附件**：`<DSH_HOME>/attachments/v1/{objects,file-objects,files}/...`。删除前会扫描其余所有会话（包含已加载会话的实时事件），仍被其他会话引用的附件自动保留；若其余会话日志不可读，则保守保留。
-4. **会话的工具输出溢出目录**：`spillStore.root` 与系统临时目录 `dsh-spill-*` 下以 `session-<sha256(id)[0..12]>` 命名的目录。
-5. **工作区与归档记账**：从工作区 `sessionIds`、归档集合与置顶集合中移除；若会话仍被 Harness 加载但空闲（标记为“已打开”），文件会立即删除，归档记账写入 `<DSH_HOME>/session-cleaner-pending.json` 并在下次启动时自动收尾，不会产生“未分组”幽灵。
-6. **搜索索引对账**：删除完成后后台异步触发一次搜索对账，清理派生索引残留。
+3. **`dsh-rewind-plugin` 回退快照**：同步移除主会话及子代理对应的 `<DSH_HOME>/rewind-snapshots/<会话ID>/` 快照备份目录。
+4. **Harness Git Worktree 与临时分支**：清理该对话自己创建的（`owned: true`）且未被其他存活会话/分叉引用的 Harness 工作树（`<repo>/.agents/worktrees/<name>` 检出及其 `.git` 指针、`.git/worktrees/<name>` 管理登记与已合并/无新增提交的 `dsh-*` 分支；池目录清空时连带移除空 `.agents/worktrees` 与自动 `.gitignore`）。含未提交/未跟踪改动的工作树或未合并分支默认保留，需在确认弹窗显式勾选才会强制移除。
+5. **仅被该对话树引用的附件**：`<DSH_HOME>/attachments/v1/{objects,file-objects,files}/...`。删除前会扫描其余所有会话（包含已加载会话的实时事件），仅被当前被删主对话及其子代理引用的附件会一并清除；仍被其他会话引用的附件自动保留，其余会话日志不可读时保守保留。
+6. **会话的工具输出溢出目录**：`spillStore.root` 与系统临时目录 `dsh-spill-*` 下以 `session-<sha256(id)[0..12]>` 命名的目录。
+7. **工作区与归档记账 + 搜索索引**：从工作区 `sessionIds`、归档集合与置顶集合中移除；若会话仍被 Harness 加载但空闲（标记为“已打开”），文件立即删除，归档记账写入 `<DSH_HOME>/session-cleaner-pending.json` 并在下次启动时自动收尾，不会产生“未分组”幽灵；删除完成后后台触发搜索索引对账。
+
+### 孤儿残留与可重建缓存维护（仅设置页）
+
+在 **设置 → 会话清理** 底部的维护卡片中，可按需手动扫描并勾选清理 7 类非工作区残留：
+
+- **孤儿子代理会话**：父对话已被删除但仍残留在磁盘的子代理日志、检查点、溢出目录、回退快照与独占附件；
+- **孤儿投影检查点**（`session_projcache`）与 **孤儿回退快照**（`rewind-snapshots`）；
+- **未被引用的孤儿附件**（全量核验无任何现有会话引用）；
+- **图片请求缩放缓存**（`<DSH_HOME>/cache/attachments/request-images/`，删后按需自动重建）；
+- **过期 Harness 临时目录**（系统临时目录中超过 24 小时未活跃的 `dsh-spill-*` / `dsh-workspace-changes-*` / `dsh-subprocess-*` / `dsh-acl-skill-*`，自动跳过当前活跃 `spillStore.root`）；
+- **旧版 v1 插件遗留日志**（`session-cleaner-journal.json` 及历史目录）。
 
 **绝不删除的内容：**
 
-- 本插件在代码层面完全隔离用户工作区，**不会扫描、也不会删除工作区中的任何文件或目录**（包括代码源码、PDF、图表、数据文件，以及 `conversations/` 目录中的产出）。
+- 本插件在代码层面完全隔离用户工作区文件，**绝不会扫描或删除工作区中的代码源码、PDF、图表、`conversations/` 产出，以及主仓库的 `.git/` 历史目录**。
 
 ## 安全模型
 
-- **仅处理已归档会话**：运行中（`ctx.agents.get(id)?.status === 'running'`）的会话禁止删除；已打开但空闲的会话可直接删除，记账延迟到下次启动自动收尾。
-- **Host 权威校验**：浏览器只提交会话 ID 与确认指令，不提交任何文件路径；所有待删除路径均由 Host 按白名单规则推导，并校验 `isSafeSessionId`、目录归属与 symlink/Junction 祖先。
-- **严格删除顺序**：先定位并校验日志目录（严格区分 `ENOENT` 缺失与 `EACCES`/`EPERM`/I/O 不可读），日志不可读时保留检查点与归档记录；批量删除中若有会话日志删除失败，该存活会话引用的附件与溢出目录自动保留。
-- **一次性确认 token**：点击“删除”时由 Host 生成短期单次确认 token，绑定会话 revision、日志目录清单摘要、检查点、附件和溢出目录；确认前若数据发生变化则拒绝执行。
-- **跨进程互斥锁**：在 `<DSH_HOME>/session-cleaner.lock` 上建立清理锁，防止多窗口或多进程并发踩踏；创建中的空锁不抢占，仅在确认原持有 PID 已退出后安全接管陈旧锁。
+- **仅处理已归档会话**：主对话或其任意子孙子代理仍在运行（`status === 'running'`）时拒绝删除；已打开但空闲的会话可直接删除，记账延迟到下次启动自动收尾。
+- **Host 权威校验**：浏览器只提交会话 ID、可选的 `forceDirtyWorktrees` 开关或维护分类与单次确认指令，不提交任何文件路径；所有待删除路径均由 Host 按白名单规则推导，并校验 `isSafeSessionId`、目录归属与 symlink/Junction 祖先。
+- **Worktree 安全护栏**：严格校验 `repositoryRoot`、`git rev-parse --show-toplevel`、非主检出登记与 `.agents/worktrees` 池边界；共享 worktree、锁定 worktree、继承自父分叉（`owned: false`）的 worktree 以及主分支 `main`/`master` 均受到保护；脏 worktree 与未合并分支默认保留，需显式二次勾选才会清理。
+- **SQLite 后端防呆**：若检测到当前 profile 启用了 `.segments/sessions.sqlite`（`SqliteSessionPersistence`），直接返回只读提示并禁止破坏性操作。
+- **严格删除顺序**：先校验日志目录（区分 `ENOENT` 缺失与 `EACCES`/`EPERM`/I/O 不可读）并先删主对话再删子代理；主对话失败时跳过子代理并保护其全部关联资源；批量部分失败时存活会话引用的附件、溢出目录、快照与工作树均自动保留。
+- **一次性确认 token**：`prepare` 与 `scan-orphans` 均签发短期单次 `confirmToken`，绑定会话/子代理/检查点/附件/溢出/快照/工作树或分类快照指纹；执行时在跨进程锁（`<DSH_HOME>/session-cleaner.lock`）内复核，任何变更立即失效拦截。
 - **延迟收尾防误删**：下次启动执行 `finalizePending()` 前会先核查日志是否重新出现；若日志存在，则取消延迟收尾，保护恢复或新建的日志。
 
 ## 安装
@@ -45,32 +58,35 @@ dsh plugin --profile <profile> add https://github.com/THao712/dsh-session-cleane
 ### 快捷删除（侧边栏日常使用）
 
 1. 在左侧会话列表中，**仅对灰色（已归档）对话**的「…」菜单（或右键菜单）显示红色的 **永久删除会话** 选项；未归档对话不显示该快捷入口，避免误删活跃对话。
-2. 点击 **永久删除会话**，在弹出的确认窗口核对预计释放空间与产出保留提示后点击 **确认永久删除**。
+2. 点击 **永久删除会话**，在原生弹窗中核对预计释放空间、子代理/快照/干净工作树明细以及产出保留提示；若存在未提交改动的工作树或未合并分支，默认保留，需要时可显式勾选强删，再点击 **确认永久删除**。
 3. 删除完成后侧边栏实时更新并弹出完成提示，清理效果与设置页完全一致。
 
-### 批量删除（设置 → 会话清理）
+### 批量删除与残留维护（设置 → 会话清理）
 
-1. 在 **设置 → 会话清理** 中查看全部已归档会话，支持按 **大小**（默认，从大到小）或 **时间** 排序，以及按标题、ID 或工作区搜索。
+1. 在 **设置 → 会话清理** 中查看全部已归档会话（含子代理关联体积），支持按 **大小**（默认，从大到小）或 **时间** 排序，以及按标题、ID 或工作区搜索。
 2. 如需删前确认产出位置，可点击会话右侧的 **文件夹图标** 直接打开工作区目录。
-3. **单条删除**：点击该行右侧的 **删除**，展开行内确认后点击 **确认永久删除**。
-4. **批量删除**：勾选多个会话（单次最多 200 个），点击顶部工具栏 **删除所选**，确认后执行。
+3. **单条 / 批量删除**：点击单行 **删除** 或勾选最多 200 个会话后点击 **删除所选**，确认（含可选脏工作树勾选）后执行。
+4. **残留与缓存维护**：在页面下方点击 **扫描残留**，按分类核对可释放空间并勾选执行维护清理。
 
 ## 接口与实现
 
-- Host：[index.js](index.js) 注册 `POST /dsh-session-cleaner/api`，使用 `connection.requestRejection()` 做同源与登录态校验，提供 3 个操作：
-  - `list`：列出已归档会话（排除待收尾项）。
-  - `prepare`：计算待删日志、检查点、独占附件与溢出目录摘要，签发短期单次 `confirmToken`。
-  - `delete`：在进程内队列与跨进程清理锁内复核指纹并执行删除。
+- Host：[index.js](index.js) + [lib/worktrees.js](lib/worktrees.js) 注册 `POST /dsh-session-cleaner/api`（声明 `auth: 'required'`，兼容新版 `peer` / `connection.admit()` 与旧版 `connection.requestRejection()` 鉴权），提供 5 个操作：
+  - `list`：列出已归档会话（含派生子代理数量与体积，排除待收尾项；SQLite 后端返回 `unsupportedBackend: 'sqlite'`）。
+  - `prepare`：级联子代理并计算日志、检查点、回退快照、Worktree/分支、独占附件与溢出目录摘要，签发短期单次 `confirmToken`。
+  - `delete`：在进程内队列与跨进程清理锁内复核指纹并执行删除（支持可选 `forceDirtyWorktrees: true`）。
+  - `scan-orphans`：只读扫描 7 类孤儿残留与可重建缓存，签发分类确认 `confirmToken`。
+  - `clean-orphans`：核对所选分类指纹并在清理锁内执行精准维护清理。
 - Client：[client.js](client.js) 同时注册：
-  - `settings.section`（id `session-cleaner`）：批量清理设置页；
-  - `contextMenus`（`target: 'session'`、`order: 650`、`afterContent: true`、`danger: true`）+ `contextMenu.icon` + `shell.overlay`：侧边栏已归档对话的「…」快捷删除入口与原生确认弹窗，与设置页共用 `prepare` / `delete` 接口。
+  - `settings.section`（id `session-cleaner`）：批量清理设置页与孤儿维护卡片；
+  - `contextMenus`（`target: 'session'`、`order: 650`、`afterContent: true`、`danger: true`）+ `contextMenu.icon` + `shell.overlay`：侧边栏已归档对话的「…」快捷删除入口与懒加载 `@deepseek-ai/dsh-client-ui-primitives` 原生确认弹窗。
 
 ## 已知边界
 
-- 不会自动级联删除未归档的子会话或分叉会话；它们有独立日志，需先归档再删除。
-- 全局可重建的附件请求图缓存 `<DSH_HOME>/cache/attachments/request-images` 由所有会话共享，本插件不主动清空。
-- 进程级临时目录（如 `dsh-workspace-changes-*`、`dsh-subprocess-*`）没有稳定会话归属，不自动清理。
-- 若其他进程正占用日志文件或附件，Windows 可能拒绝删除；失败项会显示在结果提示中，解除占用后直接重试即可。
+- 不会自动级联删除用户手动分叉的独立会话（`origin !== 'subagent'`）；它们拥有独立对话记录，需先归档再删除。
+- `cache/attachments/request-images` 为共享派生缩放缓存，不在删除单条对话时清空，可在设置页底部的“孤儿残留与可重建缓存”中按需一键清理。
+- 未满 24 小时的进程临时目录与当前活跃的 `spillStore.root` 不会被清理。
+- 若启用了 Harness 可选的 SQLite 持久化后端（`.segments/sessions.sqlite`），插件会安全拦截并提示不支持，不会执行半删。
+- 若其他进程正占用日志文件、worktree 或附件，Windows 可能拒绝删除；失败项会显示在结果提示中，解除占用后重试即可。
 
 ## 测试
 
@@ -78,11 +94,11 @@ dsh plugin --profile <profile> add https://github.com/THao712/dsh-session-cleane
 npm test
 ```
 
-回归测试（[test/cleanup.test.mjs](test/cleanup.test.mjs)）覆盖：确认 token 单次使用与并发防重放、**工作区代码/PDF/对话目录 100% 保留**、检查点与备份/附件/溢出目录彻底删除、共享附件（持久化与 live 会话）保护、不可读会话保守策略、运行中/未归档/非法 ID 拦截、已打开会话延迟收尾与重启完成/日志重现取消、日志变更失效、`EACCES` 保留记账、批量部分失败保护、symlink 拦截、跨进程锁与 HTTP 鉴权守卫。
+回归测试（[test/cleanup.test.mjs](test/cleanup.test.mjs)）覆盖：确认 token 单次使用与并发防重放、**工作区代码/PDF/对话目录 100% 保留**、子代理子树级联清理与用户分叉/运行中子代理保护、检查点与 `rewind-snapshots` 清理、真实 Git 仓库 clean/dirty/unmerged/shared/inherited Worktree 与空池清理、共享附件（持久化与 live 会话）保护、不可读会话保守策略、`scan-orphans` / `clean-orphans` 7 类维护清理、SQLite 持久化后端安全拦截、已打开会话延迟收尾与重启完成/日志重现取消、symlink 拦截、跨进程锁与 HTTP 鉴权守卫。
 
 ## 开发资料
 
-- [MEMORY.md](MEMORY.md)：v2.0.0 精简架构决策与验证基线。
+- [MEMORY.md](MEMORY.md)：v2.x 精简架构决策与验证基线。
 - [OPTIMIZATION_PLAN.md](OPTIMIZATION_PLAN.md)：真实环境验收项与验证命令。
 
 ## License

@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Session Cleanup",
-    "description": "Quickly delete archived conversations from the sidebar “…” menu or batch-clean them in Settings (removing logs, checkpoints, exclusive attachments, and spill caches) while keeping all workspace deliverables untouched."
+    "description": "Quickly delete archived conversations from the sidebar “…” menu or batch-clean them in Settings (removing logs, subagents, checkpoints, rewind snapshots, clean worktrees/branches, exclusive attachments, and orphan residuals) while keeping all workspace deliverables untouched."
   }
 }

@@ -1,8 +1,8 @@
 {
   "name": "dsh-session-cleaner-thao712",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "type": "module",
-  "description": "Permanently delete archived DeepSeek Harness conversations (logs, checkpoints, exclusive attachments, spill caches) while keeping all workspace deliverables untouched.",
+  "description": "Permanently delete archived DeepSeek Harness conversations (logs, subagents, checkpoints, rewind snapshots, clean worktrees/branches, exclusive attachments, spill caches) while keeping all workspace deliverables untouched.",
   "license": "MIT",
   "repository": {
     "type": "git",
@@ -38,6 +38,7 @@
   "files": [
     "index.js",
     "client.js",
+    "lib/*.js",
     "cordis.patch.yml",
     "locale/*.json",
     "icon.svg",

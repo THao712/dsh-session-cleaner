@@ -1,8 +1,8 @@
 # 开发记忆：会话清理插件
 
-最后更新：2026-12-06
+最后更新：2026-12-16
 
-当前版本：`2.0.0`（从 `1.10.0` 重构精简；GitHub `main` 提交 `ee2b8f6`）
+当前版本：`2.1.0`（在 `2.0.0` 基础上加入 `0.2.2-rc.5+` 兼容修复、子代理级联、`dsh-rewind-plugin` 快照清理、Harness Git Worktree/分支清理、孤儿残留维护与 SQLite 后端防呆）
 
 本文件记录已确认的架构决策、精简边界与验证基线。下次修改前先读这里，再查看 `OPTIMIZATION_PLAN.md`。
 
@@ -18,10 +18,18 @@ DeepSeek Harness 的轻量级会话清理插件，定位为**类网页端删除�
 - **彻底解耦 `session-archive`**：删除独立的“对话目录”管理面板、`folders`/`folders-delete` 接口、`conversations/index.json` 合并写和 `.index.lock` 锁协议、`project-path` 启发式目录猜测。
 - **移除重型历史任务与恢复模式**：删除 `session-cleaner-journal.json`、`session-cleaner-journal-history/`、`recoveryMode` 及前端任务轮询；日志失败时会话仍保留在列表直接重试，记账失败/已打开会话沿用轻量 `pending` 启动收尾。
 - **移除全局 `request-images` 缓存开关与 7 项范围复选框**：界面零配置，删除默认全清会话自身内部数据（日志、检查点、独占附件、溢出目录、记账）。
-- **双入口统一引擎**：
+- **双入口统一引擎 + 按需维护**：
   - **快捷删除**：通过 `ctx.inject(['contextMenus', 'workspaces'])` 注册 `target: 'session'` 的侧边栏「…」/右键菜单项（`order: 650`、`afterContent: true`、`danger: true`），**仅对 `archivedSessionIds` 中的灰色已归档会话显示**（未归档不显示，运行中禁用），配合 `shell.overlay` 原生确认弹窗与 `contextMenus.notify` Toast 反馈；
   - **批量删除**：设置页 `settings.section` 单页列表，支持单条行内确认与批量删除确认，行内保留简化版“打开工作区目录”图标（直接打开 `cwd` 或 `workspace.path`）；
-  - 两侧共用完全一致的 `prepare` → `delete` Host 引擎，并同步 `pending` 状态与列表刷新。
+  - **孤儿与可重建缓存维护**：仅在设置页提供独立卡片（`scan-orphans` / `clean-orphans`），按需扫描孤儿子代理、孤儿检查点、孤儿 rewind 快照、未引用孤儿附件、`request-images` 缩放缓存、超过 24 小时未活跃的 `dsh-*` 临时目录及旧版 v1 历史日志。
+  - 两侧共用完全一致的 `prepare` → `delete` Host 引擎（含子代理级联、`rewind-snapshots` 与 Worktree 清理），并同步 `pending` 状态与列表刷新。
+
+## 2.1.0 新增机制（彻底清零运行期痕迹）
+
+- **子代理子树级联（`origin === 'subagent'`）**：按 `header.parentSession` 递归收集所有派生的 `subagent` 子孙会话；仅级联子代理，绝不误删用户手动分叉的独立对话；任意子代理处于 `running` 时拦截父删除，父会话日志失败时跳过子代理并保护全部关联资源。
+- **Harness Worktree 与临时分支清理（[lib/worktrees.js](lib/worktrees.js)）**：读取日志中的 `plugin:worktree/created`（严格要求 `owned: true`、`seq >= inheritedEventCount`），校验 `repositoryRoot`、`.agents/worktrees` 池边界、symlink/Junction 与存活会话引用；干净工作树与已合并/0 提交 `dsh-*` 分支默认清理，并按需删除仅含 `*\n` `.gitignore` 的空池目录；脏工作树或未合并分支默认保留，需前端显式勾选 `forceDirtyWorktrees: true` 才会强删；**绝不触碰主仓库 `.git/`**。
+- **回退快照清理**：删除主会话与子代理时同步移除 `<DSH_HOME>/rewind-snapshots/<sessionId>`（检验防穿越与 symlink）。
+- **SQLite 持久化后端防呆**：检测到 `SqliteSessionPersistence` 或 `<sessions>/.segments/sessions.sqlite` 时，`list` 返回 `unsupportedBackend: 'sqlite'`，`prepare`/`scan-orphans`/`clean-orphans` 拒绝执行并返回 `409 sqlite-backend-unsupported`。
 
 ## 不可破坏的安全约束
 
@@ -53,22 +61,26 @@ DeepSeek Harness 的轻量级会话清理插件，定位为**类网页端删除�
 
 ## API 概览（`POST /dsh-session-cleaner/api`）
 
-- `list`：返回已归档会话列表（不含 `pending` 中项）、`pendingIds` 与总字节数。
-- `prepare`：输入 `{ ids }`，拦截已 `pending` / 未归档 / 运行中会话，返回待删会话/附件/溢出目录摘要、统计与单次 `confirmToken`。
-- `delete`：输入 `{ ids, confirmToken, confirmed: true }`，返回简洁清理报告。
+- `list`：返回已归档会话列表（不含 `pending` 中项，附带派生子代理数量与体积）、`pendingIds` 与总字节数（SQLite 后端返回 `unsupportedBackend: 'sqlite'`）。
+- `prepare`：输入 `{ ids }`，级联子代理并拦截已 `pending` / 未归档 / 运行中会话（含运行中子代理），返回待删会话/子代理/附件/溢出目录/回退快照/Worktree 摘要、统计与单次 `confirmToken`。
+- `delete`：输入 `{ ids, confirmToken, confirmed: true, forceDirtyWorktrees? }`，返回简洁清理报告。
+- `scan-orphans`：扫描 7 类孤儿残留与可重建缓存，签发分类确认 `confirmToken`。
+- `clean-orphans`：输入 `{ categories, confirmToken, confirmed: true }`，在清理锁内校验分类指纹并清理。
 
 ## 验证基线
 
 ```text
-npm test -> 23 项通过（1 个测试组 + 22 个子用例），0 失败，0 跳过
-node --check index.js / client.js / test/cleanup.test.mjs -> 通过
-npm pack --dry-run -> 13 个文件（dsh-session-cleaner-thao712@2.0.0）
+npm test -> 30 项通过（1 个测试组 + 29 个子用例），0 失败，0 跳过
+node --check lib/worktrees.js / index.js / client.js / test/cleanup.test.mjs -> 通过
+npm pack --dry-run -> 10 个文件（dsh-session-cleaner-thao712@2.1.0）
 git diff --check -> 通过
 ```
 
 ## 操作注意
 
 - 本地开发仓库为 `D:\deepseek-chat-delete`，profile 中 `node_modules/dsh-session-cleaner-thao712` 为指向它的 Junction；改动后必须完全重启 Harness 才加载新 bundle。
+- Harness `0.2.2-rc.5+` 移除了 `ctx.connection.requestRejection()`，改为在 `webServer.register` 声明 `auth: 'required'` 并向 `handler(req, res, peer)` 传入已鉴权的 `peer`（或调用 `ctx.connection.admit()`）；Host 路由已兼容新版 `peer`/`admit()` 与旧版 `requestRejection()`，缺失鉴权上下文时 fail-closed 返回 `403`。
+- 因为 `package.json` 设置了 `"immediately": true`，`client.js` 必须通过 `getPrimitives()` 按需懒加载 `@deepseek-ai/dsh-client-ui-primitives`（禁止顶层急切 `require`），确保原生 `Modal`、`Button` 与图标在启动第一阶段之后正常解析。
 - 测试夹具的 `archivedSessionIds` 保持动态 getter，`detachSession` 同步更新 `workspace.sessionIds`。
 - v1.x 市场截图已移除（`docs/screenshots/` 与 `screenshots.json` 均不再随包分发）；按用户决定，2.0.0 市场条目不再配截图，只保留文字介绍，不恢复 `screenshots.json`。
-- 2.0.0 市场介绍更新 PR：<https://github.com/awesome-dsh-plugin/awesome-dsh-plugin/pull/21462>；合并后由 nightly 构建刷新文案。
+- 2.0.0 市场介绍更新 PR（<https://github.com/awesome-dsh-plugin/awesome-dsh-plugin/pull/21462>）已合并；2.1.0 同步提交新 PR 更新市场描述，同时发布 GitHub Release `v2.1.0` 供 `awesome-dsh-plugin` 每日 `updates.json` 探测同步。

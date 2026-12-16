@@ -17,11 +17,15 @@ window.__ModuleLoader__.load({
     const h = React.createElement
     const { useCallback, useEffect, useMemo, useRef, useState } = React
 
-    let primitives = null
-    try {
-      primitives = require('@deepseek-ai/dsh-client-ui-primitives')
-    } catch {
-      primitives = null
+    let cachedPrimitives = null
+    function getPrimitives() {
+      if (cachedPrimitives !== null) return cachedPrimitives
+      try {
+        cachedPrimitives = require('@deepseek-ai/dsh-client-ui-primitives')
+      } catch {
+        return null
+      }
+      return cachedPrimitives
     }
 
     const NS = 'session-cleaner'
@@ -42,6 +46,7 @@ window.__ModuleLoader__.load({
         quickToastPending: '已删除“{title}”的文件（释放 {bytes}），归档记账将在下次启动自动收尾。',
         quickToastPartial: '删除“{title}”未完全完成：{message}',
         alreadyPending: '该会话的文件已删除，归档记录将在下次启动 Harness 时自动清除。',
+        sqliteUnsupported: '当前 Harness 配置使用了 SQLite 会话存储（.segments/sessions.sqlite），暂不支持自动清理。',
         loading: '正在读取已归档会话…',
         loadFailed: '无法读取已归档会话：{message}',
         retry: '重试',
@@ -63,6 +68,7 @@ window.__ModuleLoader__.load({
         live: '运行中',
         opened: '已打开',
         missing: '日志缺失',
+        subagentBadge: '含 {count} 个子代理',
         untitled: '未命名会话',
         messages: '{count} 条记录',
         noWorkspace: '未归入工作区',
@@ -74,14 +80,26 @@ window.__ModuleLoader__.load({
         preparing: '准备中…',
         confirmSingleTitle: '确认永久删除“{title}”？',
         confirmBatchTitle: '确认永久删除已选的 {count} 个会话？',
-        confirmSafeNote: '操作不可撤销；仅删除对话记录与独占缓存，工作区内的代码、PDF 等产出文件不受影响。',
+        confirmSafeNote: '操作不可撤销；仅删除对话数据、关联子代理、干净的 Harness 工作树与独占缓存，工作区内的代码、PDF 等产出文件不受影响。',
         confirmBreakdown: '预计释放 {total}（{details}）',
         confirmBreakdownEmpty: '仅清理归档与会话记录。',
         detailLogs: '日志 {size}',
+        detailSubagents: '子代理 {count} 个 {size}',
         detailProjection: '检查点 {size}',
         detailAttachments: '独占附件 {count} 个 {size}',
         detailSpills: '临时缓存 {size}',
+        detailRewind: '回退快照 {size}',
+        detailWorktrees: '干净工作树 {count} 个 {size}',
+        detailPrunableWorktrees: '失效工作树登记 {count} 条',
+        detailBranches: '临时分支 {count} 个',
         confirmKeptAttachments: '有 {count} 个附件仍被其他会话引用，将自动保留。',
+        worktreeSharedNote: '有 {count} 个工作树仍被其他会话或分叉使用，将自动保留。',
+        worktreeLockedNote: '有 {count} 个已锁定的工作树将保留。',
+        dirtyWorktreeWarn: '以下 {count} 个工作树含未提交/未跟踪改动或未合并分支，默认保留以防误删未合并产物：',
+        worktreeDirtyReason: '未提交/未跟踪改动 {count} 项',
+        worktreeBranchReason: '未合并分支 {branch}（{commits} 个提交）',
+        forceDirtyWorktreeLabel: '同时强制删除上述工作树目录与未合并分支（不可恢复）',
+        forceDirtyWorktreeWithSizeLabel: '同时强制删除上述工作树目录与未合并分支（释放 {size}，不可恢复）',
         confirmOpenNote: '包含已打开的会话：文件会立即删除，归档记账将在下次启动自动收尾。',
         confirmDelete: '确认永久删除',
         deleting: '正在删除…',
@@ -90,6 +108,10 @@ window.__ModuleLoader__.load({
         resultTitle: '删除完成',
         resultSummary: '已删除 {sessions} 个会话，释放 {bytes}。',
         resultDetails: '日志 {logs} 份 · 检查点 {projections} 份 · 附件 {attachments} 个 · 临时目录 {spills} 个',
+        resultExtras: '连带清理：{items}',
+        resultSubagents: '子代理 {count} 个',
+        resultRewind: '回退快照 {count} 份',
+        resultWorktrees: '工作树 {worktrees} 个 · 分支 {branches} 个',
         resultKeptAttachments: '保留 {count} 个共享或不可核验的附件。',
         resultPending: '有 {count} 个已打开会话的归档记账将在下次启动自动收尾，不会进入“未分组”。',
         resultMissing: '其中 {count} 个会话日志此前已缺失，已清理归档记录。',
@@ -100,6 +122,35 @@ window.__ModuleLoader__.load({
         requestTimeout: '请求超时或已取消，请重试。',
         prepareFailed: '准备删除失败：{message}',
         deleteFailed: '删除失败：{message}',
+        orphanTitle: '孤儿残留与可重建缓存',
+        orphanIntro: '清理历史遗留的孤儿运行数据及可自动重建的图片缩放缓存；绝不触碰活跃会话与任何工作区产出文件。',
+        orphanScan: '扫描残留',
+        orphanScanning: '正在扫描…',
+        orphanRescan: '重新扫描',
+        orphanTotal: '可释放 {size}',
+        orphanEmpty: '未发现可清理的孤儿残留或过期缓存。',
+        orphanCleanSelected: '清理所选 ({size})',
+        orphanConfirmTitle: '确认清理所选的孤儿残留与缓存？',
+        orphanConfirmNote: '所选项目仅包含孤儿数据或可重建缓存，不会影响当前会话或工作区内的代码、PDF 等产出。',
+        orphanConfirmButton: '确认清理',
+        orphanCleaning: '正在清理…',
+        orphanDone: '维护完成：已清理 {count} 项，释放 {size}。',
+        orphanUnverifiedAttachments: '部分会话日志不可读或超过扫描上限，为安全起见已跳过孤儿附件检测。',
+        orphanCountUnit: '{count} 项',
+        cat_orphanSubagents: '孤儿子代理会话',
+        catHint_orphanSubagents: '父对话已删除但仍残留的子代理日志、检查点与快照',
+        cat_orphanCheckpoints: '孤儿投影检查点',
+        catHint_orphanCheckpoints: '对应会话已不存在的 session_projcache 缓存文件',
+        cat_orphanRewindSnapshots: '孤儿回退快照',
+        catHint_orphanRewindSnapshots: '对应会话已不存在的 rewind-snapshots 文件备份',
+        cat_orphanAttachments: '未被引用的孤儿附件',
+        catHint_orphanAttachments: '经全量日志核验已无任何会话引用的独占图片/文件对象',
+        cat_requestImageCache: '图片请求缩放缓存',
+        catHint_requestImageCache: '发往模型前的图片缩放缓存，删后按需自动重建',
+        cat_staleTempDirs: '过期 Harness 临时目录',
+        catHint_staleTempDirs: '系统临时目录中超过 24 小时未活跃的 dsh-* 残留目录',
+        cat_legacyJournals: '旧版插件历史日志',
+        catHint_legacyJournals: '1.x 版本遗留的 session-cleaner-journal 文件与历史目录',
       },
       en: {
         navLabel: 'Session cleanup',
@@ -113,6 +164,7 @@ window.__ModuleLoader__.load({
         quickToastPending: 'Deleted files for “{title}” ({bytes} freed); archive bookkeeping will finish on the next start.',
         quickToastPartial: 'Could not finish deleting “{title}”: {message}',
         alreadyPending: 'This Session’s files were already deleted; its archive record will clear automatically on the next Harness start.',
+        sqliteUnsupported: 'This Harness profile uses SQLite session persistence (.segments/sessions.sqlite), which Session Cleanup does not yet support.',
         loading: 'Reading archived Sessions…',
         loadFailed: 'Could not read archived Sessions: {message}',
         retry: 'Retry',
@@ -134,6 +186,7 @@ window.__ModuleLoader__.load({
         live: 'Running',
         opened: 'Open',
         missing: 'Log missing',
+        subagentBadge: '{count} subagent(s)',
         untitled: 'Untitled Session',
         messages: '{count} records',
         noWorkspace: 'No workspace',
@@ -145,14 +198,26 @@ window.__ModuleLoader__.load({
         preparing: 'Preparing…',
         confirmSingleTitle: 'Permanently delete “{title}”?',
         confirmBatchTitle: 'Permanently delete {count} selected Sessions?',
-        confirmSafeNote: 'This cannot be undone. Only conversation data and exclusive caches are removed; code, PDFs, and other workspace deliverables stay untouched.',
+        confirmSafeNote: 'This cannot be undone. Only conversation data, subagents, clean Harness worktrees, and exclusive caches are removed; code, PDFs, and workspace deliverables stay untouched.',
         confirmBreakdown: 'Will free {total} ({details})',
         confirmBreakdownEmpty: 'Only archive and Session records will be cleared.',
         detailLogs: 'logs {size}',
+        detailSubagents: '{count} subagent(s) {size}',
         detailProjection: 'checkpoints {size}',
         detailAttachments: '{count} exclusive attachment(s) {size}',
         detailSpills: 'spill cache {size}',
+        detailRewind: 'rewind snapshots {size}',
+        detailWorktrees: '{count} clean worktree(s) {size}',
+        detailPrunableWorktrees: '{count} prunable worktree(s)',
+        detailBranches: '{count} branch(es)',
         confirmKeptAttachments: '{count} attachment(s) are still referenced by other Sessions and will be kept.',
+        worktreeSharedNote: '{count} worktree(s) are still referenced by another Session or fork and will be kept.',
+        worktreeLockedNote: '{count} locked worktree(s) will be kept.',
+        dirtyWorktreeWarn: '{count} worktree(s) have uncommitted/untracked changes or unmerged branches and are kept by default:',
+        worktreeDirtyReason: '{count} uncommitted/untracked file(s)',
+        worktreeBranchReason: 'unmerged branch {branch} ({commits} commit(s))',
+        forceDirtyWorktreeLabel: 'Also force-remove dirty worktree(s) and unmerged branch(es) (irreversible)',
+        forceDirtyWorktreeWithSizeLabel: 'Also force-remove dirty worktree(s) and unmerged branch(es) ({size}, irreversible)',
         confirmOpenNote: 'Includes open Session(s): files are removed now and archive bookkeeping finishes on the next Harness start.',
         confirmDelete: 'Confirm permanent delete',
         deleting: 'Deleting…',
@@ -161,6 +226,10 @@ window.__ModuleLoader__.load({
         resultTitle: 'Deletion complete',
         resultSummary: 'Deleted {sessions} Session(s), freeing {bytes}.',
         resultDetails: '{logs} log(s) · {projections} checkpoint(s) · {attachments} attachment(s) · {spills} spill dir(s)',
+        resultExtras: 'Also cleaned: {items}',
+        resultSubagents: '{count} subagent(s)',
+        resultRewind: '{count} rewind snapshot(s)',
+        resultWorktrees: '{worktrees} worktree(s) · {branches} branch(es)',
         resultKeptAttachments: 'Kept {count} shared or unverified attachment(s).',
         resultPending: '{count} open Session(s) will finish archive bookkeeping on the next Harness start without appearing under Ungrouped.',
         resultMissing: '{count} Session log(s) were already missing; archive records were cleared.',
@@ -171,6 +240,35 @@ window.__ModuleLoader__.load({
         requestTimeout: 'The request timed out or was cancelled. Try again.',
         prepareFailed: 'Could not prepare deletion: {message}',
         deleteFailed: 'Deletion failed: {message}',
+        orphanTitle: 'Orphan residuals & rebuildable cache',
+        orphanIntro: 'Clean leftover orphaned runtime data and rebuildable image caches; active Sessions and all workspace deliverables remain untouched.',
+        orphanScan: 'Scan residuals',
+        orphanScanning: 'Scanning…',
+        orphanRescan: 'Rescan',
+        orphanTotal: '{size} reclaimable',
+        orphanEmpty: 'No orphan residuals or stale caches found.',
+        orphanCleanSelected: 'Clean selected ({size})',
+        orphanConfirmTitle: 'Clean selected orphan residuals & caches?',
+        orphanConfirmNote: 'Selected items are only orphaned runtime artifacts or rebuildable caches; active Sessions and workspace deliverables are unaffected.',
+        orphanConfirmButton: 'Confirm clean',
+        orphanCleaning: 'Cleaning…',
+        orphanDone: 'Maintenance complete: removed {count} item(s), freeing {size}.',
+        orphanUnverifiedAttachments: 'Some Sessions could not be read or exceed the scan limit; orphan attachment check was skipped for safety.',
+        orphanCountUnit: '{count} item(s)',
+        cat_orphanSubagents: 'Orphan subagent Sessions',
+        catHint_orphanSubagents: 'Subagent logs, checkpoints, and snapshots whose parent conversation was deleted',
+        cat_orphanCheckpoints: 'Orphan projection checkpoints',
+        catHint_orphanCheckpoints: 'Stale session_projcache files whose Session no longer exists',
+        cat_orphanRewindSnapshots: 'Orphan rewind snapshots',
+        catHint_orphanRewindSnapshots: 'Leftover rewind-snapshots folders with no matching Session',
+        cat_orphanAttachments: 'Unreferenced attachments',
+        catHint_orphanAttachments: 'Verified attachment objects not referenced by any existing Session',
+        cat_requestImageCache: 'Request image resize cache',
+        catHint_requestImageCache: 'Resized image request cache; rebuilt automatically if needed',
+        cat_staleTempDirs: 'Stale Harness temp directories',
+        catHint_staleTempDirs: 'Temp dsh-* directories inactive for over 24 hours',
+        cat_legacyJournals: 'Legacy v1 plugin journals',
+        catHint_legacyJournals: 'Deprecated 1.x session-cleaner-journal files and history folder',
       },
     }
 
@@ -441,28 +539,77 @@ window.__ModuleLoader__.load({
       return (report?.logs?.bytes || 0) +
         (report?.projection?.bytes || 0) +
         (report?.attachments?.bytes || 0) +
-        (report?.spills?.bytes || 0)
+        (report?.spills?.bytes || 0) +
+        (report?.rewind?.bytes || 0) +
+        (report?.worktrees?.bytes || 0)
     }
 
     function planSummary(plan, t) {
       const deletableAttachments = (plan.attachments || []).filter((item) => item.deletable === true)
       const keptAttachments = (plan.attachments || []).length - deletableAttachments.length
       const hasOpen = (plan.sessions || []).some((session) => session.open === true)
+      const subagents = plan.subagents || []
+      const worktrees = plan.worktrees || []
+      const cleanWorktrees = worktrees.filter((wt) => wt.deletableByDefault === true)
+      const removableWorktreeDirs = cleanWorktrees.filter((wt) => wt.status === 'clean')
+      const prunableWorktreeDirs = cleanWorktrees.filter((wt) => wt.status === 'prunable')
+      const cleanBranches = worktrees.filter((wt) => wt.branchDeletableByDefault === true).length
+      const dirtyWorktrees = worktrees.filter((wt) => wt.requiresForce === true || wt.branchRequiresForce === true)
+      const sharedWorktrees = worktrees.filter((wt) => wt.status === 'shared').length
+      const lockedWorktrees = worktrees.filter((wt) => wt.status === 'locked').length
+      const rewindBytes = plan.totals.rewindBytes || 0
+      const subagentBytes = plan.totals.subagentBytes || 0
+      const worktreeBytes = plan.totals.worktreeBytes || 0
+      const dirtyWorktreeBytes = plan.totals.dirtyWorktreeBytes || 0
+
       const details = []
       if (plan.totals.sessionBytes > 0) details.push(t('detailLogs', { size: formatBytes(plan.totals.sessionBytes) }))
+      if (subagents.length > 0) {
+        details.push(t('detailSubagents', { count: subagents.length, size: formatBytes(subagentBytes) }))
+      }
       if (plan.totals.projectionBytes > 0) details.push(t('detailProjection', { size: formatBytes(plan.totals.projectionBytes) }))
       if (deletableAttachments.length > 0) {
         details.push(t('detailAttachments', { count: deletableAttachments.length, size: formatBytes(plan.totals.attachmentBytes) }))
       }
       if (plan.totals.spillBytes > 0) details.push(t('detailSpills', { size: formatBytes(plan.totals.spillBytes) }))
+      if (rewindBytes > 0) details.push(t('detailRewind', { size: formatBytes(rewindBytes) }))
+      if (removableWorktreeDirs.length > 0) {
+        details.push(t('detailWorktrees', { count: removableWorktreeDirs.length, size: formatBytes(worktreeBytes) }))
+      }
+      if (prunableWorktreeDirs.length > 0) {
+        details.push(t('detailPrunableWorktrees', { count: prunableWorktreeDirs.length }))
+      }
+      if (cleanBranches > 0) details.push(t('detailBranches', { count: cleanBranches }))
+
       return {
         breakdownText: details.length > 0
           ? t('confirmBreakdown', { total: formatBytes(plan.totals.totalBytes), details: details.join(' · ') })
           : t('confirmBreakdownEmpty'),
         keptAttachments,
         hasOpen,
+        dirtyWorktrees,
+        dirtyWorktreeBytes,
+        sharedWorktrees,
+        lockedWorktrees,
         warnings: plan.warnings || [],
       }
+    }
+
+    function resultExtrasText(report, t) {
+      const parts = []
+      if ((report?.subagents?.removed || 0) > 0) {
+        parts.push(t('resultSubagents', { count: report.subagents.removed }))
+      }
+      if ((report?.rewind?.removed || 0) > 0) {
+        parts.push(t('resultRewind', { count: report.rewind.removed }))
+      }
+      if ((report?.worktrees?.removed || 0) > 0 || (report?.worktrees?.branchesRemoved || 0) > 0) {
+        parts.push(t('resultWorktrees', {
+          worktrees: report.worktrees.removed || 0,
+          branches: report.worktrees.branchesRemoved || 0,
+        }))
+      }
+      return parts.length > 0 ? t('resultExtras', { items: parts.join(' · ') }) : null
     }
 
     function badge(text, extra) {
@@ -470,6 +617,7 @@ window.__ModuleLoader__.load({
     }
 
     function TrashIcon() {
+      const primitives = getPrimitives()
       if (primitives && typeof primitives.IconTrashOutlineRegular === 'function') {
         return h(primitives.IconTrashOutlineRegular, null)
       }
@@ -516,6 +664,7 @@ window.__ModuleLoader__.load({
 
       const messageOf = (error) => {
         if (error && error.code === 'already-pending') return t('alreadyPending')
+        if (error && error.code === 'sqlite-backend-unsupported') return t('sqliteUnsupported')
         if (error && (error.name === 'AbortError' || error.name === 'TimeoutError')) return t('requestTimeout')
         return error instanceof Error ? error.message : String(error)
       }
@@ -565,8 +714,63 @@ window.__ModuleLoader__.load({
         )
       }
 
+      function WorktreeNotices({ summary, forceDirty, disabled, onToggleForce }) {
+        return h(
+          React.Fragment,
+          null,
+          summary.sharedWorktrees > 0
+            ? h('div', { style: STYLE.meta }, t('worktreeSharedNote', { count: summary.sharedWorktrees }))
+            : null,
+          summary.lockedWorktrees > 0
+            ? h('div', { style: STYLE.meta }, t('worktreeLockedNote', { count: summary.lockedWorktrees }))
+            : null,
+          summary.dirtyWorktrees.length > 0
+            ? h(
+                'div',
+                { style: { ...STYLE.confirmBox, marginTop: 4 } },
+                h('div', { style: STYLE.warn }, t('dirtyWorktreeWarn', { count: summary.dirtyWorktrees.length })),
+                summary.dirtyWorktrees.slice(0, 5).map((wt) => {
+                  const reasons = []
+                  if (wt.requiresForce === true) {
+                    const fileHint = Array.isArray(wt.dirtyFiles) && wt.dirtyFiles.length > 0
+                      ? ` (${wt.dirtyFiles.slice(0, 3).join(', ')})`
+                      : ''
+                    reasons.push(`${t('worktreeDirtyReason', { count: wt.dirtyCount || (wt.dirtyFiles?.length || 1) })}${fileHint}`)
+                  }
+                  if (wt.branchRequiresForce === true) {
+                    reasons.push(t('worktreeBranchReason', { branch: wt.branch, commits: wt.unmergedCommits || 1 }))
+                  }
+                  return h(
+                    'div',
+                    { key: wt.path, style: STYLE.mono },
+                    `${wt.path} — ${reasons.join(' · ')}`,
+                  )
+                }),
+                h(
+                  'label',
+                  { style: { ...STYLE.inline, cursor: disabled ? 'default' : 'pointer', fontSize: 12 } },
+                  h('input', {
+                    type: 'checkbox',
+                    style: STYLE.checkbox,
+                    checked: forceDirty,
+                    disabled,
+                    onChange: (event) => onToggleForce(event.target.checked),
+                  }),
+                  h('span', { style: STYLE.warn }, summary.dirtyWorktreeBytes > 0
+                    ? t('forceDirtyWorktreeWithSizeLabel', { size: formatBytes(summary.dirtyWorktreeBytes) })
+                    : t('forceDirtyWorktreeLabel')),
+                ),
+              )
+            : null,
+        )
+      }
+
       function ConfirmPanel(props) {
         const { plan, title, deleting, error, onConfirm, onCancel } = props
+        const [forceDirty, setForceDirty] = useState(false)
+        useEffect(() => {
+          setForceDirty(false)
+        }, [plan])
         const summary = planSummary(plan, t)
 
         return h(
@@ -578,6 +782,12 @@ window.__ModuleLoader__.load({
           summary.keptAttachments > 0
             ? h('div', { style: STYLE.meta }, t('confirmKeptAttachments', { count: summary.keptAttachments }))
             : null,
+          h(WorktreeNotices, {
+            summary,
+            forceDirty,
+            disabled: deleting,
+            onToggleForce: setForceDirty,
+          }),
           summary.hasOpen ? h('div', { style: STYLE.warn }, t('confirmOpenNote')) : null,
           summary.warnings.map((warning, index) => h('div', { key: index, style: STYLE.warn }, warning)),
           error ? h('div', { style: STYLE.error }, t('deleteFailed', { message: error })) : null,
@@ -588,7 +798,7 @@ window.__ModuleLoader__.load({
               type: 'button',
               disabled: deleting,
               style: { ...STYLE.button, ...STYLE.danger, ...(deleting ? STYLE.disabled : {}) },
-              onClick: onConfirm,
+              onClick: () => onConfirm(forceDirty),
             }, deleting ? t('deleting') : t('confirmDelete')),
             h('button', {
               type: 'button',
@@ -604,6 +814,7 @@ window.__ModuleLoader__.load({
       function QuickDeleteDialog({ request, onClose }) {
         const [preparing, setPreparing] = useState(true)
         const [plan, setPlan] = useState(null)
+        const [forceDirtyWorktrees, setForceDirtyWorktrees] = useState(false)
         const [deleting, setDeleting] = useState(false)
         const [error, setError] = useState(null)
         const [stale, setStale] = useState(false)
@@ -615,6 +826,7 @@ window.__ModuleLoader__.load({
           abortRef.current = controller
           setPreparing(true)
           setPlan(null)
+          setForceDirtyWorktrees(false)
           setError(null)
           setStale(false)
           callApi('prepare', { ids: [request.sessionId] }, { signal: controller.signal, timeoutMs: 180000 })
@@ -655,6 +867,7 @@ window.__ModuleLoader__.load({
         }, [deleting, onClose])
 
         useEffect(() => {
+          const primitives = getPrimitives()
           if (primitives && typeof primitives.Modal === 'function') return undefined
           const onKeyDown = (event) => {
             if (event.key === 'Escape') close()
@@ -672,6 +885,7 @@ window.__ModuleLoader__.load({
               ids: [request.sessionId],
               confirmToken: plan.confirmToken,
               confirmed: true,
+              forceDirtyWorktrees,
             }, { timeoutMs: 600000 })
             emitDeleted([request.sessionId], report.pending)
             await refreshClientSessions()
@@ -722,6 +936,14 @@ window.__ModuleLoader__.load({
           summary !== null && summary.keptAttachments > 0
             ? h('div', { style: STYLE.meta }, t('confirmKeptAttachments', { count: summary.keptAttachments }))
             : null,
+          summary !== null
+            ? h(WorktreeNotices, {
+                summary,
+                forceDirty: forceDirtyWorktrees,
+                disabled: deleting,
+                onToggleForce: setForceDirtyWorktrees,
+              })
+            : null,
           summary !== null && summary.hasOpen
             ? h('div', { style: STYLE.warn }, t('confirmOpenNote'))
             : null,
@@ -732,6 +954,7 @@ window.__ModuleLoader__.load({
           error !== null ? h('div', { style: STYLE.error, role: 'alert' }, error) : null,
         )
 
+        const primitives = getPrimitives()
         if (primitives && typeof primitives.Modal === 'function' && typeof primitives.Button === 'function') {
           const footer = h(
             React.Fragment,
@@ -802,9 +1025,251 @@ window.__ModuleLoader__.load({
         })
       }
 
+      const ORPHAN_ORDER = [
+        'orphanSubagents',
+        'orphanCheckpoints',
+        'orphanRewindSnapshots',
+        'orphanAttachments',
+        'requestImageCache',
+        'staleTempDirs',
+        'legacyJournals',
+      ]
+
+      function OrphanMaintenanceCard({ disabled, onCleaned }) {
+        const [scanning, setScanning] = useState(false)
+        const [scan, setScan] = useState(null)
+        const [checked, setChecked] = useState(() => new Set())
+        const [confirming, setConfirming] = useState(false)
+        const [cleaning, setCleaning] = useState(false)
+        const [error, setError] = useState(null)
+        const [report, setReport] = useState(null)
+        const abortRef = useRef(null)
+
+        useEffect(() => () => {
+          abortRef.current?.abort()
+        }, [])
+
+        const runScan = async () => {
+          if (scanning || cleaning || disabled) return
+          abortRef.current?.abort()
+          const controller = new AbortController()
+          abortRef.current = controller
+          setScanning(true)
+          setError(null)
+          setConfirming(false)
+          setReport(null)
+          try {
+            const value = await callApi('scan-orphans', {}, { signal: controller.signal, timeoutMs: 180000 })
+            if (abortRef.current !== controller) return
+            setScan(value)
+            const initialChecked = new Set()
+            for (const key of ORPHAN_ORDER) {
+              const info = value?.categories?.[key]
+              if (info && (info.count > 0 || info.bytes > 0)) initialChecked.add(key)
+            }
+            setChecked(initialChecked)
+          } catch (err) {
+            if (abortRef.current !== controller) return
+            setError(messageOf(err))
+          } finally {
+            if (abortRef.current === controller) {
+              setScanning(false)
+              abortRef.current = null
+            }
+          }
+        }
+
+        const toggleCategory = (key) => {
+          setConfirming(false)
+          setChecked((prev) => {
+            const next = new Set(prev)
+            if (next.has(key)) next.delete(key)
+            else next.add(key)
+            return next
+          })
+        }
+
+        const selectedCategories = useMemo(
+          () => ORPHAN_ORDER.filter((key) => checked.has(key) && scan?.categories?.[key] && (scan.categories[key].count > 0 || scan.categories[key].bytes > 0)),
+          [checked, scan],
+        )
+        const selectedBytes = useMemo(
+          () => selectedCategories.reduce((sum, key) => sum + (scan?.categories?.[key]?.bytes || 0), 0),
+          [selectedCategories, scan],
+        )
+
+        const runClean = async () => {
+          if (scan === null || selectedCategories.length === 0 || cleaning || disabled) return
+          setCleaning(true)
+          setError(null)
+          try {
+            const value = await callApi('clean-orphans', {
+              categories: selectedCategories,
+              confirmToken: scan.confirmToken,
+              confirmed: true,
+            }, { timeoutMs: 300000 })
+            setConfirming(false)
+            setScan(null)
+            setChecked(new Set())
+            setReport(value)
+            if ((value?.byCategory?.orphanSubagents?.removed || 0) > 0 && typeof onCleaned === 'function') {
+              await onCleaned()
+            }
+          } catch (err) {
+            if (err && ['stale-plan', 'plan-required', 'plan-consumed', 'plan-in-use'].includes(err.code)) {
+              setConfirming(false)
+              setScan(null)
+              setError(t('stalePlan'))
+            } else {
+              setError(messageOf(err))
+            }
+          } finally {
+            setCleaning(false)
+          }
+        }
+
+        const hasAnyItems = scan !== null && ORPHAN_ORDER.some((key) => {
+          const info = scan.categories?.[key]
+          return info && (info.count > 0 || info.bytes > 0)
+        })
+
+        return h(
+          'section',
+          { style: STYLE.card },
+          h(
+            'div',
+            { style: STYLE.cardHead },
+            h(
+              'div',
+              { style: STYLE.inline },
+              h('h3', { style: STYLE.cardTitle }, t('orphanTitle')),
+              scan !== null && scan.totalBytes > 0
+                ? h('span', { style: STYLE.meta }, t('orphanTotal', { size: formatBytes(scan.totalBytes) }))
+                : null,
+            ),
+            h(
+              'div',
+              { style: STYLE.inline },
+              h('button', {
+                type: 'button',
+                style: { ...STYLE.button, ...STYLE.primary, ...(scanning || cleaning || disabled ? STYLE.disabled : {}) },
+                disabled: scanning || cleaning || disabled,
+                onClick: runScan,
+              }, scanning ? t('orphanScanning') : scan === null ? t('orphanScan') : t('orphanRescan')),
+              hasAnyItems
+                ? h('button', {
+                    type: 'button',
+                    disabled: selectedCategories.length === 0 || scanning || cleaning || disabled,
+                    style: {
+                      ...STYLE.button,
+                      ...STYLE.dangerGhost,
+                      ...(selectedCategories.length === 0 || scanning || cleaning || disabled ? STYLE.disabled : {}),
+                    },
+                    onClick: () => setConfirming(true),
+                  }, cleaning ? t('orphanCleaning') : t('orphanCleanSelected', { size: formatBytes(selectedBytes) }))
+                : null,
+            ),
+          ),
+          h(
+            'div',
+            { style: STYLE.cardBody },
+            h('div', { style: { ...STYLE.meta, padding: '8px 0 4px' } }, t('orphanIntro')),
+            error ? h('div', { style: { ...STYLE.error, paddingBottom: 6 } }, error) : null,
+            report !== null
+              ? h(
+                  'div',
+                  { style: { ...STYLE.banner, margin: '6px 0' } },
+                  h(
+                    'div',
+                    { style: STYLE.inline },
+                    h('span', { style: STYLE.ok }, t('orphanDone', {
+                      count: report.removedItems || 0,
+                      size: formatBytes(report.freedBytes || 0),
+                    })),
+                    h('span', { style: STYLE.spacer }),
+                    h('button', { type: 'button', style: STYLE.button, onClick: () => setReport(null) }, t('close')),
+                  ),
+                  (report.errors || []).map((err, idx) => h('div', { key: idx, style: STYLE.error }, `${err.scope}: ${err.id} — ${err.message}`)),
+                  (report.warnings || []).map((warn, idx) => h('div', { key: idx, style: STYLE.warn }, warn)),
+                )
+              : null,
+            confirming && scan !== null
+              ? h(
+                  'div',
+                  { style: { ...STYLE.confirmBox, marginBottom: 8 } },
+                  h('div', { style: STYLE.strong }, t('orphanConfirmTitle')),
+                  h('div', { style: STYLE.meta }, t('orphanConfirmNote')),
+                  h(
+                    'div',
+                    { style: { ...STYLE.inline, marginTop: 2 } },
+                    h('button', {
+                      type: 'button',
+                      disabled: cleaning,
+                      style: { ...STYLE.button, ...STYLE.danger, ...(cleaning ? STYLE.disabled : {}) },
+                      onClick: runClean,
+                    }, cleaning ? t('orphanCleaning') : t('orphanConfirmButton')),
+                    h('button', {
+                      type: 'button',
+                      disabled: cleaning,
+                      style: { ...STYLE.button, ...(cleaning ? STYLE.disabled : {}) },
+                      onClick: () => setConfirming(false),
+                    }, t('cancel')),
+                  ),
+                )
+              : null,
+            scan !== null
+              ? !hasAnyItems
+                ? h('div', { style: STYLE.empty }, t('orphanEmpty'))
+                : h(
+                    'div',
+                    null,
+                    ORPHAN_ORDER.map((key, index) => {
+                      const info = scan.categories?.[key] || { count: 0, bytes: 0 }
+                      const emptyCat = info.count === 0 && info.bytes === 0
+                      return h(
+                        'div',
+                        {
+                          key,
+                          style: { ...STYLE.rowWrap, ...(index === ORPHAN_ORDER.length - 1 ? STYLE.rowWrapLast : {}) },
+                        },
+                        h(
+                          'div',
+                          { style: STYLE.row },
+                          h('input', {
+                            type: 'checkbox',
+                            style: STYLE.checkbox,
+                            checked: checked.has(key) && !emptyCat,
+                            disabled: emptyCat || scanning || cleaning || disabled,
+                            onChange: () => toggleCategory(key),
+                            'aria-label': t(`cat_${key}`),
+                          }),
+                          h(
+                            'div',
+                            { style: STYLE.grow },
+                            h('div', { style: STYLE.strong }, t(`cat_${key}`)),
+                            h('div', { style: STYLE.meta }, t(`catHint_${key}`)),
+                            key === 'orphanAttachments' && info.verified === false
+                              ? h('div', { style: STYLE.warn }, t('orphanUnverifiedAttachments'))
+                              : null,
+                          ),
+                          h(
+                            'div',
+                            { style: { ...STYLE.meta, flex: 'none', textAlign: 'right' } },
+                            `${t('orphanCountUnit', { count: info.count || 0 })} · ${formatBytes(info.bytes || 0)}`,
+                          ),
+                        ),
+                      )
+                    }),
+                  )
+              : null,
+          ),
+        )
+      }
+
       function CleanupPage() {
         const [phase, setPhase] = useState('loading')
         const [loadError, setLoadError] = useState(null)
+        const [unsupportedBackend, setUnsupportedBackend] = useState(null)
         const [sessions, setSessions] = useState([])
         const [sortMode, setSortMode] = useState('size')
         const [search, setSearch] = useState('')
@@ -848,6 +1313,7 @@ window.__ModuleLoader__.load({
             if (seq !== loadSeq.current) return
             const list = Array.isArray(value.sessions) ? value.sessions : []
             if (Array.isArray(value.pendingIds)) addDeferredIds(value.pendingIds)
+            setUnsupportedBackend(value.unsupportedBackend || null)
             setSessions(list)
             setSessionLimit(SESSION_PAGE)
             setSelected((previous) => {
@@ -913,7 +1379,7 @@ window.__ModuleLoader__.load({
           list.sort((left, right) => {
             if (left.missing !== right.missing) return left.missing ? 1 : -1
             if (sortMode === 'size') {
-              const sizeDiff = (right.sizeBytes || 0) - (left.sizeBytes || 0)
+              const sizeDiff = ((right.sizeBytes || 0) + (right.subagentBytes || 0)) - ((left.sizeBytes || 0) + (left.subagentBytes || 0))
               if (sizeDiff !== 0) return sizeDiff
             }
             const createdDiff = (right.createdAt || 0) - (left.createdAt || 0)
@@ -934,11 +1400,11 @@ window.__ModuleLoader__.load({
 
         const displaySessions = visibleSessions.slice(0, sessionLimit)
         const totalBytes = useMemo(
-          () => sessions.reduce((sum, session) => sum + (session.sizeBytes || 0), 0),
+          () => sessions.reduce((sum, session) => sum + (session.sizeBytes || 0) + (session.subagentBytes || 0), 0),
           [sessions],
         )
         const selectedBytes = useMemo(
-          () => sessions.filter((session) => selected.has(session.id)).reduce((sum, session) => sum + (session.sizeBytes || 0), 0),
+          () => sessions.filter((session) => selected.has(session.id)).reduce((sum, session) => sum + (session.sizeBytes || 0) + (session.subagentBytes || 0), 0),
           [sessions, selected],
         )
 
@@ -1004,7 +1470,7 @@ window.__ModuleLoader__.load({
           }
         }
 
-        const confirmDeleteNow = async () => {
+        const confirmDeleteNow = async (forceDirtyWorktrees = false) => {
           if (pendingConfirm === null || deleting) return
           setDeleting(true)
           setActionError(null)
@@ -1013,6 +1479,7 @@ window.__ModuleLoader__.load({
               ids: pendingConfirm.ids,
               confirmToken: pendingConfirm.plan.confirmToken,
               confirmed: true,
+              forceDirtyWorktrees: forceDirtyWorktrees === true,
             }, { timeoutMs: 600000 })
             const removedSet = new Set(pendingConfirm.ids)
             addDeferredIds(value.pending)
@@ -1038,6 +1505,7 @@ window.__ModuleLoader__.load({
         }
 
         const busy = deleting || preparingTarget !== null
+        const extrasSummary = report !== null ? resultExtrasText(report, t) : null
 
         return h(
           'div',
@@ -1069,6 +1537,7 @@ window.__ModuleLoader__.load({
                   attachments: report.attachments?.removed || 0,
                   spills: report.spills?.removed || 0,
                 })),
+                extrasSummary !== null ? h('div', { style: STYLE.meta }, extrasSummary) : null,
                 (report.attachments?.skipped || 0) > 0
                   ? h('div', { style: STYLE.meta }, t('resultKeptAttachments', { count: report.attachments.skipped }))
                   : null,
@@ -1182,22 +1651,26 @@ window.__ModuleLoader__.load({
                       h('div', { style: STYLE.error }, t('loadFailed', { message: loadError || '' })),
                       h('button', { type: 'button', style: { ...STYLE.button, marginTop: 8 }, onClick: load }, t('retry')),
                     )
-                  : sessions.length === 0
-                    ? h('div', { style: STYLE.empty }, t('empty'))
-                    : visibleSessions.length === 0
-                      ? h('div', { style: STYLE.empty }, t('noMatchingSessions'))
-                      : h(
-                          'div',
-                          { style: STYLE.list },
-                          displaySessions.map((session, index) => {
-                            const title = session.title || t('untitled')
-                            const openPath = session.cwd || session.workspace?.path
-                            const meta = [
-                              session.workspace ? session.workspace.title : t('noWorkspace'),
-                              formatDate(session.createdAt),
-                            ]
-                            if (session.sizeBytes) meta.push(formatBytes(session.sizeBytes))
-                            if (session.eventCount) meta.push(t('messages', { count: session.eventCount }))
+                  : unsupportedBackend === 'sqlite'
+                    ? h('div', { style: { ...STYLE.warn, padding: '14px 0' } }, t('sqliteUnsupported'))
+                    : sessions.length === 0
+                      ? h('div', { style: STYLE.empty }, t('empty'))
+                      : visibleSessions.length === 0
+                        ? h('div', { style: STYLE.empty }, t('noMatchingSessions'))
+                        : h(
+                            'div',
+                            { style: STYLE.list },
+                            displaySessions.map((session, index) => {
+                              const title = session.title || t('untitled')
+                              const openPath = session.cwd || session.workspace?.path
+                              const rowBytes = (session.sizeBytes || 0) + (session.subagentBytes || 0)
+                              const meta = [
+                                session.workspace ? session.workspace.title : t('noWorkspace'),
+                                formatDate(session.createdAt),
+                              ]
+                              if (rowBytes > 0) meta.push(formatBytes(rowBytes))
+                              if (session.subagentCount > 0) meta.push(t('subagentBadge', { count: session.subagentCount }))
+                              if (session.eventCount) meta.push(t('messages', { count: session.eventCount }))
                             const isConfirmingHere = pendingConfirm !== null && pendingConfirm.target === session.id
                             const isPreparingHere = preparingTarget === session.id
                             const rowError = openError && openError.id === session.id ? openError.message : null
@@ -1278,6 +1751,16 @@ window.__ModuleLoader__.load({
                 : null,
             ),
           ),
+
+          unsupportedBackend !== 'sqlite'
+            ? h(OrphanMaintenanceCard, {
+                disabled: busy,
+                onCleaned: async () => {
+                  await refreshClientSessions()
+                  await load()
+                },
+              })
+            : null,
         )
       }
 

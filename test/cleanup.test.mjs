@@ -9,6 +9,7 @@ import {
   readFile,
   rm,
   symlink,
+  unlink,
   utimes,
   writeFile,
 } from 'node:fs/promises'
@@ -66,7 +67,7 @@ async function makeHarness(options = {}) {
   const events = options.events ?? []
   const eventsById = new Map(options.eventsById ?? [[id, events]])
   if (!eventsById.has(id)) eventsById.set(id, events)
-  const liveById = new Map(options.live ?? [])
+  const liveById = options.liveById ?? new Map(options.live ?? [])
   const openErrorIds = new Set(options.openErrorIds ?? [])
   const sessionIds = options.sessionIds ?? [id]
   const skipSessionDirs = new Set(options.skipSessionDirs ?? [])
@@ -124,6 +125,7 @@ async function makeHarness(options = {}) {
   }
 
   let route
+  const extraServices = options.services ?? {}
   const ctx = {
     effect(fn) { return fn() },
     get(serviceName) {
@@ -131,8 +133,10 @@ async function makeHarness(options = {}) {
       if (serviceName === 'workingDirectory' && workingDirs.size > 0) {
         return { get(sessionObj) { return workingDirs.get(sessionObj?.id) } }
       }
+      if (Object.hasOwn(extraServices, serviceName)) return extraServices[serviceName]
       return undefined
     },
+    ...(options.registry !== undefined ? { registry: options.registry } : {}),
     webServer: { register(value) { route = value; return () => {} } },
     connection: options.connection ?? {
       admit(request) {
@@ -206,7 +210,7 @@ async function makeHarness(options = {}) {
       },
     },
   }
-  apply(ctx)
+  apply(typeof options.wrapCtx === 'function' ? options.wrapCtx(ctx) : ctx)
   assert.equal(route.path, '/dsh-session-cleaner/api')
   assert.equal(route.auth, 'required')
 
@@ -216,14 +220,28 @@ async function makeHarness(options = {}) {
     req.url = '/dsh-session-cleaner/api'
     req.headers = contentType === null ? { ...headers } : { 'content-type': contentType, ...headers }
     let result = ''
+    const resHeaders = {}
     const res = {
       statusCode: 200,
       headersSent: false,
-      setHeader() {},
-      end(value) { result = value ?? ''; this.headersSent = true },
+      writableEnded: false,
+      destroyed: false,
+      on() { return this },
+      flushHeaders() { this.headersSent = true },
+      setHeader(key, value) { resHeaders[String(key).toLowerCase()] = value },
+      write(value) { result += value ?? ''; return true },
+      end(value) { result += value ?? ''; this.headersSent = true; this.writableEnded = true },
     }
     await route.handler(req, res, peer)
-    return { statusCode: res.statusCode, text: result, json: result ? JSON.parse(result) : null }
+    let json = null
+    if (result) {
+      try {
+        json = JSON.parse(result)
+      } catch {
+        json = null
+      }
+    }
+    return { statusCode: res.statusCode, headers: resHeaders, text: result, json }
   }
 
   async function call(op, payload = {}) {
@@ -1741,6 +1759,345 @@ test('session cleaner v2 regressions', async (t) => {
     } finally {
       await harness.cleanup()
       await rm(rootTemp, { recursive: true, force: true })
+    }
+  })
+
+  await t.test('idle open Session with Cordis agentLoop.lifecycle disposer unloads immediately and beats projection cache detach flush race', async () => {
+    const id = nextId()
+    const liveById = new Map([[id, { snapshotEvents() { return [] } }]])
+    const agentStatuses = new Map([[id, 'idle']])
+    const projFileRef = { path: '' }
+    let tableChain = Promise.resolve()
+    const storageTable = {
+      put(key) {
+        const writeTask = tableChain.then(async () => {
+          await new Promise((resolve) => setTimeout(resolve, 30))
+          await mkdir(dirname(projFileRef.path), { recursive: true })
+          await writeFile(projFileRef.path, JSON.stringify({ id: key, flushedOnDetach: true }))
+        })
+        tableChain = writeTask.then(() => undefined, () => undefined)
+        return writeTask
+      },
+      delete() {
+        const deleteTask = tableChain.then(async () => {
+          try {
+            await unlink(projFileRef.path)
+            return true
+          } catch (error) {
+            if (error?.code === 'ENOENT') return false
+            throw error
+          }
+        })
+        tableChain = deleteTask.then(() => undefined, () => undefined)
+        return deleteTask
+      },
+    }
+    let disposeCalls = 0
+    const disposer = async () => {
+      disposeCalls += 1
+      liveById.delete(id)
+      agentStatuses.delete(id)
+      void storageTable.put(id)
+    }
+    disposer[Symbol.for('cordis.effect')] = { label: `agentLoop.lifecycle(${id})`, children: [] }
+
+    const harness = await makeHarness({
+      id,
+      liveById,
+      agentStatuses,
+      storageTable,
+      services: {
+        sessionController: {
+          ctx: { fiber: { _disposables: [disposer] } },
+        },
+      },
+    })
+    projFileRef.path = join(harness.home, 'storages', 'session_projcache', 'sessions', `${id}.json`)
+    try {
+      const prepared = await harness.call('prepare', { ids: [id] })
+      assert.equal(prepared.ok, true)
+      assert.equal(prepared.value.sessions[0].open, true)
+      assert.equal(prepared.value.sessions[0].willDefer, false)
+
+      const deleted = await harness.call('delete', {
+        ids: [id],
+        confirmToken: prepared.value.confirmToken,
+        confirmed: true,
+      })
+      assert.equal(deleted.ok, true)
+      assert.equal(disposeCalls, 1)
+      assert.deepEqual(deleted.value.pending, [])
+      assert.equal(deleted.value.sessions.deferred, 0)
+      assert.equal(deleted.value.logs.removed, 1)
+      assert.equal(deleted.value.projection.removed, 1)
+      assert.deepEqual(deleted.value.errors, [])
+      assert.equal(harness.archived.has(id), false)
+      assert.deepEqual(harness.workspace.detached, [id])
+      assert.deepEqual(harness.unpinned, [id])
+
+      await assert.rejects(access(harness.sessionDir), /ENOENT/)
+      await assert.rejects(access(projFileRef.path), /ENOENT/)
+      await assert.rejects(access(join(harness.home, 'session-cleaner-pending.json')), /ENOENT/)
+
+      await new Promise((resolve) => setTimeout(resolve, 60))
+      await assert.rejects(access(projFileRef.path), /ENOENT/)
+    } finally {
+      await harness.cleanup()
+    }
+  })
+
+  await t.test('agentLoop.scope fallback and open idle cascaded subagent discovered via ctx.registry unload and clean immediately', async () => {
+    const parentId = nextId()
+    const subId = nextId()
+    const liveById = new Map([
+      [parentId, { snapshotEvents() { return [] } }],
+      [subId, { snapshotEvents() { return [] } }],
+    ])
+    const agentStatuses = new Map([
+      [parentId, 'idle'],
+      [subId, 'idle'],
+    ])
+    let parentDisposeCalls = 0
+    const parentDisposer = async () => {
+      parentDisposeCalls += 1
+      liveById.delete(parentId)
+      agentStatuses.delete(parentId)
+    }
+    parentDisposer[Symbol.for('cordis.effect')] = { label: `agentLoop.scope(${parentId})`, children: [] }
+
+    let subDisposeCalls = 0
+    const subDisposer = async () => {
+      subDisposeCalls += 1
+      liveById.delete(subId)
+      agentStatuses.delete(subId)
+    }
+    subDisposer[Symbol.for('cordis.effect')] = { label: `agentLoop.lifecycle(${subId})`, children: [] }
+
+    const harness = await makeHarness({
+      id: parentId,
+      sessionIds: [parentId, subId],
+      archivedIds: [parentId],
+      projection: true,
+      snapshots: [
+        { header: { id: parentId, cwd: tmpdir(), createdAt: Date.now() - 5000 }, revision: 'r1', sizeBytes: 64 },
+        { header: { id: subId, cwd: tmpdir(), createdAt: Date.now() - 4000, origin: 'subagent', parentSession: parentId }, revision: 'r2', sizeBytes: 32 },
+      ],
+      liveById,
+      agentStatuses,
+      services: {
+        agentLoop: {
+          ctx: { fiber: { _disposables: [parentDisposer] } },
+        },
+      },
+      registry: {
+        *values() {
+          yield { fibers: [{ _disposables: [subDisposer] }] }
+        },
+      },
+    })
+    try {
+      const subProj = join(harness.home, 'storages', 'session_projcache', 'sessions', `${subId}.json`)
+      await writeFile(subProj, '{"checkpoint":"sub"}')
+
+      const prepared = await harness.call('prepare', { ids: [parentId] })
+      assert.equal(prepared.ok, true)
+      assert.equal(prepared.value.sessions[0].open, true)
+      assert.equal(prepared.value.sessions[0].willDefer, false)
+      assert.equal(prepared.value.subagents.length, 1)
+      assert.equal(prepared.value.subagents[0].open, true)
+      assert.equal(prepared.value.subagents[0].willDefer, false)
+
+      const deleted = await harness.call('delete', {
+        ids: [parentId],
+        confirmToken: prepared.value.confirmToken,
+        confirmed: true,
+      })
+      assert.equal(deleted.ok, true)
+      assert.equal(parentDisposeCalls, 1)
+      assert.equal(subDisposeCalls, 1)
+      assert.deepEqual(deleted.value.pending, [])
+      assert.equal(deleted.value.sessions.deferred, 0)
+      assert.equal(deleted.value.logs.removed, 2)
+      assert.equal(deleted.value.projection.removed, 2)
+      assert.equal(deleted.value.subagents.removed, 1)
+      assert.deepEqual(deleted.value.errors, [])
+      assert.equal(harness.archived.has(parentId), false)
+      assert.deepEqual(harness.workspace.detached, [parentId, subId])
+
+      await assert.rejects(access(harness.sessionDirs.get(parentId)), /ENOENT/)
+      await assert.rejects(access(harness.sessionDirs.get(subId)), /ENOENT/)
+      await assert.rejects(access(join(harness.home, 'storages', 'session_projcache', 'sessions', `${parentId}.json`)), /ENOENT/)
+      await assert.rejects(access(subProj), /ENOENT/)
+      await assert.rejects(access(join(harness.home, 'session-cleaner-pending.json')), /ENOENT/)
+    } finally {
+      await harness.cleanup()
+    }
+  })
+
+  await t.test('strict Cordis-like ctx proxy throwing on uninjected properties does not fail prepare or delete', async () => {
+    const id = nextId()
+    const liveById = new Map([[id, { snapshotEvents() { return [] } }]])
+    const agentStatuses = new Map([[id, 'idle']])
+    let disposeCalls = 0
+    const disposer = async () => {
+      disposeCalls += 1
+      liveById.delete(id)
+      agentStatuses.delete(id)
+    }
+    disposer[Symbol.for('cordis.effect')] = { label: `agentLoop.lifecycle(${id})`, children: [] }
+
+    const allowed = new Set([
+      'agents', 'connection', 'effect', 'fiber', 'get', 'logger',
+      'reflect', 'registry', 'sessionPersistence', 'sessionQuery',
+      'sessions', 'storageDomain', 'webServer', 'workspaceRegistry',
+    ])
+    const callerFiber = { _disposables: [] }
+    const ownerFiber = { _disposables: [disposer] }
+
+    const harness = await makeHarness({
+      id,
+      liveById,
+      agentStatuses,
+      wrapCtx(ctx) {
+        const target = Object.assign(ctx, {
+          fiber: callerFiber,
+          [Symbol.for('cordis.root')]: { fiber: { _disposables: [] } },
+          reflect: {
+            _getImpl(name) {
+              if (name === 'sessionController') return { ctx: { fiber: ownerFiber } }
+              return undefined
+            },
+          },
+          get(name) {
+            if (name === 'sessionController') return { ctx: { fiber: callerFiber } }
+            return undefined
+          },
+        })
+        return new Proxy(target, {
+          get(obj, prop, receiver) {
+            if (typeof prop === 'string' && !allowed.has(prop)) {
+              throw new Error(`cannot get property "${prop}" without inject`)
+            }
+            return Reflect.get(obj, prop, receiver)
+          },
+        })
+      },
+    })
+    try {
+      const prepared = await harness.call('prepare', { ids: [id] })
+      assert.equal(prepared.ok, true)
+      assert.equal(prepared.value.sessions[0].open, true)
+      assert.equal(prepared.value.sessions[0].willDefer, false)
+
+      const deleted = await harness.call('delete', {
+        ids: [id],
+        confirmToken: prepared.value.confirmToken,
+        confirmed: true,
+      })
+      assert.equal(deleted.ok, true)
+      assert.equal(disposeCalls, 1)
+      assert.deepEqual(deleted.value.pending, [])
+      assert.equal(deleted.value.logs.removed, 1)
+      assert.deepEqual(deleted.value.errors, [])
+      assert.equal(harness.archived.has(id), false)
+      assert.deepEqual(harness.workspace.detached, [id])
+    } finally {
+      await harness.cleanup()
+    }
+  })
+
+  await t.test('running Agent with lifecycle disposer is still rejected and disposer is never invoked', async () => {
+    const id = nextId()
+    const liveById = new Map([[id, { snapshotEvents() { return [] } }]])
+    const agentStatuses = new Map([[id, 'running']])
+    let disposeCalls = 0
+    const disposer = async () => {
+      disposeCalls += 1
+      liveById.delete(id)
+      agentStatuses.delete(id)
+    }
+    disposer[Symbol.for('cordis.effect')] = { label: `agentLoop.lifecycle(${id})`, children: [] }
+
+    const harness = await makeHarness({
+      id,
+      liveById,
+      agentStatuses,
+      services: {
+        sessionController: {
+          ctx: { fiber: { _disposables: [disposer] } },
+        },
+      },
+    })
+    try {
+      const prepared = await harness.call('prepare', { ids: [id] })
+      assert.equal(prepared.ok, false)
+      assert.equal(prepared.error.code, 'session-live')
+      assert.equal(disposeCalls, 0)
+    } finally {
+      await harness.cleanup()
+    }
+  })
+
+  await t.test('stream: true on list and scan-orphans emits ordered NDJSON progress events ending at 100%', async () => {
+    const id = nextId()
+    const harness = await makeHarness({
+      id,
+      events: [attachmentEvent(`sha256:${'c'.repeat(64)}`)],
+    })
+    try {
+      const listRes = await harness.rawCall({ body: JSON.stringify({ op: 'list', stream: true }) })
+      assert.equal(listRes.statusCode, 200)
+      assert.match(String(listRes.headers['content-type']), /application\/x-ndjson/)
+      const listEvents = listRes.text.trim().split('\n').map((line) => JSON.parse(line))
+      const listProgress = listEvents.filter((evt) => evt.type === 'progress')
+      const listResult = listEvents.at(-1)
+      assert.ok(listProgress.length >= 2)
+      for (let i = 1; i < listProgress.length; i += 1) {
+        assert.ok(listProgress[i].percent >= listProgress[i - 1].percent)
+      }
+      assert.equal(listProgress.at(-1).percent, 100)
+      assert.equal(listProgress.at(-1).stage, 'done')
+      assert.ok(listProgress.some((evt) => evt.stage === 'list-sessions'))
+      assert.equal(listResult.type, 'result')
+      assert.equal(listResult.ok, true)
+      assert.equal(listResult.value.sessions.length, 1)
+
+      const scanRes = await harness.rawCall({ body: JSON.stringify({ op: 'scan-orphans', stream: true }) })
+      assert.equal(scanRes.statusCode, 200)
+      assert.match(String(scanRes.headers['content-type']), /application\/x-ndjson/)
+      const scanEvents = scanRes.text.trim().split('\n').map((line) => JSON.parse(line))
+      const scanProgress = scanEvents.filter((evt) => evt.type === 'progress')
+      const scanResult = scanEvents.at(-1)
+      for (let i = 1; i < scanProgress.length; i += 1) {
+        assert.ok(scanProgress[i].percent >= scanProgress[i - 1].percent)
+      }
+      const stages = new Set(scanProgress.map((evt) => evt.stage))
+      for (const expected of ['init', 'subagents', 'checkpoints', 'rewinds', 'attachments', 'requestImages', 'tempDirs', 'legacyJournals', 'done']) {
+        assert.equal(stages.has(expected), true, `missing stage: ${expected}`)
+      }
+      assert.equal(scanProgress.at(-1).percent, 100)
+      assert.equal(scanResult.type, 'result')
+      assert.equal(scanResult.ok, true)
+      assert.equal(typeof scanResult.value.confirmToken, 'string')
+      assert.equal(typeof scanResult.value.categories, 'object')
+    } finally {
+      await harness.cleanup()
+    }
+  })
+
+  await t.test('stream: true on scan-orphans with SQLite backend streams structured error result cleanly', async () => {
+    const dbHarness = await makeHarness({ sqlitePersistence: true })
+    try {
+      const scanRes = await dbHarness.rawCall({ body: JSON.stringify({ op: 'scan-orphans', stream: true }) })
+      assert.equal(scanRes.statusCode, 200)
+      assert.match(String(scanRes.headers['content-type']), /application\/x-ndjson/)
+      const lines = scanRes.text.trim().split('\n').map((line) => JSON.parse(line))
+      const finalEvent = lines.at(-1)
+      assert.equal(finalEvent.type, 'result')
+      assert.equal(finalEvent.ok, false)
+      assert.equal(finalEvent.error.code, 'sqlite-backend-unsupported')
+    } finally {
+      await dbHarness.cleanup()
     }
   })
 

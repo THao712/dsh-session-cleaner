@@ -16,7 +16,7 @@ A lightweight DeepSeek Harness plugin for permanently deleting archived conversa
 4. **Harness Git Worktree 与临时分支**：清理该对话自己创建的（`owned: true`）且未被其他存活会话/分叉引用的 Harness 工作树（`<repo>/.agents/worktrees/<name>` 检出及其 `.git` 指针、`.git/worktrees/<name>` 管理登记与已合并/无新增提交的 `dsh-*` 分支；池目录清空时连带移除空 `.agents/worktrees` 与自动 `.gitignore`）。含未提交/未跟踪改动的工作树或未合并分支默认保留，需在确认弹窗显式勾选才会强制移除。
 5. **仅被该对话树引用的附件**：`<DSH_HOME>/attachments/v1/{objects,file-objects,files}/...`。删除前会扫描其余所有会话（包含已加载会话的实时事件），仅被当前被删主对话及其子代理引用的附件会一并清除；仍被其他会话引用的附件自动保留，其余会话日志不可读时保守保留。
 6. **会话的工具输出溢出目录**：`spillStore.root` 与系统临时目录 `dsh-spill-*` 下以 `session-<sha256(id)[0..12]>` 命名的目录。
-7. **工作区与归档记账 + 搜索索引**：从工作区 `sessionIds`、归档集合与置顶集合中移除；若会话仍被 Harness 加载但空闲（标记为“已打开”），文件立即删除，归档记账写入 `<DSH_HOME>/session-cleaner-pending.json` 并在下次启动时自动收尾，不会产生“未分组”幽灵；删除完成后后台触发搜索索引对账。
+7. **工作区与归档记账 + 搜索索引**：删除前若会话仍处于已打开但空闲状态，会自动通过 `agentLoop` 生命周期卸载内存中的会话与 Agent 并串行清理 `session_projcache` 的 `detach` 写入，使侧边栏**立即移除无需重启**；随后从工作区 `sessionIds`、归档集合与置顶集合中移除并后台触发搜索索引对账。仅当卸载不可用或失败时，才回退写入 `<DSH_HOME>/session-cleaner-pending.json` 并在下次启动自动收尾，避免产生“未分组”幽灵。
 
 ### 孤儿残留与可重建缓存维护（仅设置页）
 
@@ -35,7 +35,7 @@ A lightweight DeepSeek Harness plugin for permanently deleting archived conversa
 
 ## 安全模型
 
-- **仅处理已归档会话**：主对话或其任意子孙子代理仍在运行（`status === 'running'`）时拒绝删除；已打开但空闲的会话可直接删除，记账延迟到下次启动自动收尾。
+- **仅处理已归档会话**：主对话或其任意子孙子代理仍在运行（`status === 'running'`）时拒绝删除；已打开但空闲的会话会在删前自动卸载并立即完成记账（若运行时无法卸载，则回退延迟到下次启动自动收尾）。
 - **Host 权威校验**：浏览器只提交会话 ID、可选的 `forceDirtyWorktrees` 开关或维护分类与单次确认指令，不提交任何文件路径；所有待删除路径均由 Host 按白名单规则推导，并校验 `isSafeSessionId`、目录归属与 symlink/Junction 祖先。
 - **Worktree 安全护栏**：严格校验 `repositoryRoot`、`git rev-parse --show-toplevel`、非主检出登记与 `.agents/worktrees` 池边界；共享 worktree、锁定 worktree、继承自父分叉（`owned: false`）的 worktree 以及主分支 `main`/`master` 均受到保护；脏 worktree 与未合并分支默认保留，需显式二次勾选才会清理。
 - **SQLite 后端防呆**：若检测到当前 profile 启用了 `.segments/sessions.sqlite`（`SqliteSessionPersistence`），直接返回只读提示并禁止破坏性操作。
@@ -63,18 +63,18 @@ dsh plugin --profile <profile> add https://github.com/THao712/dsh-session-cleane
 
 ### 批量删除与残留维护（设置 → 会话清理）
 
-1. 在 **设置 → 会话清理** 中查看全部已归档会话（含子代理关联体积），支持按 **大小**（默认，从大到小）或 **时间** 排序，以及按标题、ID 或工作区搜索。
+1. 在 **设置 → 会话清理** 中查看全部已归档会话（含子代理关联体积），支持按 **大小**（默认，从大到小）或 **时间** 排序，以及按标题、ID 或工作区搜索；点击 **刷新** 时会显示实时进度条并保留当前列表不闪白。
 2. 如需删前确认产出位置，可点击会话右侧的 **文件夹图标** 直接打开工作区目录。
 3. **单条 / 批量删除**：点击单行 **删除** 或勾选最多 200 个会话后点击 **删除所选**，确认（含可选脏工作树勾选）后执行。
-4. **残留与缓存维护**：在页面下方点击 **扫描残留**，按分类核对可释放空间并勾选执行维护清理。
+4. **残留与缓存维护**：在页面下方点击 **扫描残留**（会通过实时进度条展示各扫描阶段、百分比与计数），按分类核对可释放空间并勾选执行维护清理。
 
 ## 接口与实现
 
 - Host：[index.js](index.js) + [lib/worktrees.js](lib/worktrees.js) 注册 `POST /dsh-session-cleaner/api`（声明 `auth: 'required'`，兼容新版 `peer` / `connection.admit()` 与旧版 `connection.requestRejection()` 鉴权），提供 5 个操作：
-  - `list`：列出已归档会话（含派生子代理数量与体积，排除待收尾项；SQLite 后端返回 `unsupportedBackend: 'sqlite'`）。
+  - `list`：列出已归档会话（含派生子代理数量与体积，排除待收尾项；SQLite 后端返回 `unsupportedBackend: 'sqlite'`）。支持传入 `stream: true` 以 NDJSON（`application/x-ndjson`）实时流式推送进度事件。
   - `prepare`：级联子代理并计算日志、检查点、回退快照、Worktree/分支、独占附件与溢出目录摘要，签发短期单次 `confirmToken`。
   - `delete`：在进程内队列与跨进程清理锁内复核指纹并执行删除（支持可选 `forceDirtyWorktrees: true`）。
-  - `scan-orphans`：只读扫描 7 类孤儿残留与可重建缓存，签发分类确认 `confirmToken`。
+  - `scan-orphans`：只读扫描 7 类孤儿残留与可重建缓存，签发分类确认 `confirmToken`。支持传入 `stream: true` 以 NDJSON 实时流式推送各扫描阶段进度与计数。
   - `clean-orphans`：核对所选分类指纹并在清理锁内执行精准维护清理。
 - Client：[client.js](client.js) 同时注册：
   - `settings.section`（id `session-cleaner`）：批量清理设置页与孤儿维护卡片；

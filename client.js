@@ -51,6 +51,24 @@ window.__ModuleLoader__.load({
         loadFailed: '无法读取已归档会话：{message}',
         retry: '重试',
         refresh: '刷新',
+        refreshing: '刷新中…',
+        progress_list_check: '正在检查存储状态…',
+        progress_list_sessions: '正在读取会话目录…',
+        progress_list_titles: '正在读取会话标题…',
+        progress_list_titles_count: '正在读取会话标题（共 {total} 个）…',
+        progress_list_finalize: '正在整理会话列表…',
+        progress_orphan_init: '正在读取会话与归档索引…',
+        progress_orphan_subagents: '正在检查孤儿子代理…',
+        progress_orphan_subagents_count: '正在检查孤儿子代理（{current}/{total}）…',
+        progress_orphan_checkpoints: '正在扫描孤儿投影检查点…',
+        progress_orphan_rewinds: '正在扫描孤儿回退快照…',
+        progress_orphan_attachments: '正在核验附件引用…',
+        progress_orphan_attachments_count: '正在核验附件引用（{current}/{total}）…',
+        progress_orphan_requestImages: '正在统计图片请求缓存…',
+        progress_orphan_tempDirs: '正在检查过期临时目录…',
+        progress_orphan_tempDirs_count: '正在检查过期临时目录（{current}/{total}）…',
+        progress_orphan_legacyJournals: '正在检查旧版历史日志…',
+        progress_done: '完成',
         empty: '当前没有已归档的会话。',
         listTitle: '已归档会话',
         totalSize: '合计 {size}',
@@ -169,6 +187,24 @@ window.__ModuleLoader__.load({
         loadFailed: 'Could not read archived Sessions: {message}',
         retry: 'Retry',
         refresh: 'Refresh',
+        refreshing: 'Refreshing…',
+        progress_list_check: 'Checking storage backend…',
+        progress_list_sessions: 'Reading Session directories…',
+        progress_list_titles: 'Reading Session titles…',
+        progress_list_titles_count: 'Reading Session titles ({total})…',
+        progress_list_finalize: 'Preparing Session list…',
+        progress_orphan_init: 'Loading Session and archive index…',
+        progress_orphan_subagents: 'Checking orphan subagents…',
+        progress_orphan_subagents_count: 'Checking orphan subagents ({current}/{total})…',
+        progress_orphan_checkpoints: 'Scanning orphan checkpoints…',
+        progress_orphan_rewinds: 'Scanning orphan rewind snapshots…',
+        progress_orphan_attachments: 'Verifying attachment references…',
+        progress_orphan_attachments_count: 'Verifying attachment references ({current}/{total})…',
+        progress_orphan_requestImages: 'Measuring request image cache…',
+        progress_orphan_tempDirs: 'Scanning stale temp directories…',
+        progress_orphan_tempDirs_count: 'Scanning stale temp directories ({current}/{total})…',
+        progress_orphan_legacyJournals: 'Checking legacy plugin journals…',
+        progress_done: 'Done',
         empty: 'There are no archived Sessions.',
         listTitle: 'Archived Sessions',
         totalSize: '{size} total',
@@ -465,6 +501,39 @@ window.__ModuleLoader__.load({
       ok: { color: 'var(--dsw-alias-state-success-primary)', fontWeight: 550 },
       list: { maxHeight: 420, overflowY: 'auto' },
       empty: { color: 'var(--dsw-alias-label-secondary)', padding: '16px 0' },
+      progressWrap: {
+        display: 'flex',
+        flexDirection: 'column',
+        gap: 6,
+        padding: '10px 0 8px',
+      },
+      progressHeader: {
+        display: 'flex',
+        justifyContent: 'space-between',
+        alignItems: 'center',
+        gap: 8,
+        fontSize: 12,
+        color: 'var(--dsw-alias-label-secondary)',
+      },
+      progressPercent: {
+        fontVariantNumeric: 'tabular-nums',
+        fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Consolas, monospace',
+        fontWeight: 550,
+        flex: 'none',
+      },
+      progressTrack: {
+        height: 6,
+        borderRadius: 999,
+        background: 'var(--dsw-alias-bg-layer-2)',
+        border: '1px solid var(--dsw-alias-border-l1)',
+        overflow: 'hidden',
+      },
+      progressFill: {
+        height: '100%',
+        borderRadius: 999,
+        background: 'var(--dsw-alias-brand-primary)',
+        transition: 'width 180ms ease-out',
+      },
     }
 
     function createStore(initial) {
@@ -514,6 +583,171 @@ window.__ModuleLoader__.load({
       return data.value
     }
 
+    function parseNdjsonLine(line, handlers) {
+      const trimmed = line.trim()
+      if (trimmed.length === 0) return
+      const msg = JSON.parse(trimmed)
+      if (msg === null || typeof msg !== 'object') return
+      if (msg.type === 'progress' && typeof handlers.onProgress === 'function') {
+        handlers.onProgress(msg)
+      } else if (msg.type === 'result') {
+        handlers.onResult(msg)
+      }
+    }
+
+    async function callApiStream(op, payload, options = {}) {
+      const timeoutMs = Number.isFinite(options.timeoutMs) ? options.timeoutMs : 180000
+      const timeoutSignal = typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function'
+        ? AbortSignal.timeout(timeoutMs)
+        : undefined
+      let signal = options.signal ?? timeoutSignal
+      if (options.signal !== undefined && timeoutSignal !== undefined && typeof AbortSignal.any === 'function') {
+        signal = AbortSignal.any([options.signal, timeoutSignal])
+      }
+      const response = await fetch(ROUTE, {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { 'content-type': 'application/json' },
+        signal,
+        body: JSON.stringify({ op, stream: true, ...payload }),
+      })
+      const contentType = String(response.headers?.get?.('content-type') || '').toLowerCase()
+      if (!contentType.includes('application/x-ndjson')) {
+        let data
+        try {
+          data = await response.json()
+        } catch {
+          throw new Error(`HTTP ${response.status}`)
+        }
+        if (data === null || typeof data !== 'object' || data.ok !== true) {
+          const error = new Error(data?.error?.message || `HTTP ${response.status}`)
+          error.code = data?.error?.code || 'request-failed'
+          throw error
+        }
+        return data.value
+      }
+      let finalResult = null
+      const handlers = {
+        onProgress: options.onProgress,
+        onResult: (msg) => { finalResult = msg },
+      }
+      if (response.body && typeof response.body.getReader === 'function') {
+        const reader = response.body.getReader()
+        const decoder = new TextDecoder()
+        let buffer = ''
+        let completed = false
+        try {
+          while (true) {
+            const { done, value } = await reader.read()
+            if (done) {
+              completed = true
+              break
+            }
+            buffer += decoder.decode(value, { stream: true })
+            let nl = buffer.indexOf('\n')
+            while (nl !== -1) {
+              const line = buffer.slice(0, nl)
+              buffer = buffer.slice(nl + 1)
+              parseNdjsonLine(line, handlers)
+              nl = buffer.indexOf('\n')
+            }
+          }
+          buffer += decoder.decode()
+          if (buffer.trim().length > 0) parseNdjsonLine(buffer, handlers)
+        } finally {
+          if (!completed) {
+            try { await reader.cancel() } catch { /* stream already closed */ }
+          }
+        }
+      } else {
+        const text = await response.text()
+        for (const line of text.split('\n')) parseNdjsonLine(line, handlers)
+      }
+      if (finalResult === null) throw new Error(`HTTP ${response.status}`)
+      if (finalResult.ok !== true) {
+        const error = new Error(finalResult?.error?.message || `HTTP ${response.status}`)
+        error.code = finalResult?.error?.code || 'request-failed'
+        throw error
+      }
+      return finalResult.value
+    }
+
+    function waitBriefly(ms, signal) {
+      return new Promise((resolve) => {
+        if (signal?.aborted) { resolve(); return }
+        const onAbort = () => {
+          clearTimeout(timer)
+          resolve()
+        }
+        const timer = setTimeout(() => {
+          signal?.removeEventListener('abort', onAbort)
+          resolve()
+        }, ms)
+        signal?.addEventListener('abort', onAbort, { once: true })
+      })
+    }
+
+    function formatProgressLabel(progress, t) {
+      if (!progress) return ''
+      const stage = progress.stage
+      const current = typeof progress.current === 'number' ? progress.current : null
+      const total = typeof progress.total === 'number' ? progress.total : null
+      switch (stage) {
+        case 'list-check': return t('progress_list_check')
+        case 'list-sessions': return t('progress_list_sessions')
+        case 'list-titles':
+          return total !== null && total > 0
+            ? t('progress_list_titles_count', { total })
+            : t('progress_list_titles')
+        case 'list-finalize': return t('progress_list_finalize')
+        case 'init': return t('progress_orphan_init')
+        case 'subagents':
+          return total !== null && total > 0 && current !== null
+            ? t('progress_orphan_subagents_count', { current, total })
+            : t('progress_orphan_subagents')
+        case 'checkpoints': return t('progress_orphan_checkpoints')
+        case 'rewinds': return t('progress_orphan_rewinds')
+        case 'attachments':
+          return total !== null && total > 0 && current !== null
+            ? t('progress_orphan_attachments_count', { current, total })
+            : t('progress_orphan_attachments')
+        case 'requestImages': return t('progress_orphan_requestImages')
+        case 'tempDirs':
+          return total !== null && total > 0 && current !== null
+            ? t('progress_orphan_tempDirs_count', { current, total })
+            : t('progress_orphan_tempDirs')
+        case 'legacyJournals': return t('progress_orphan_legacyJournals')
+        case 'done': return t('progress_done')
+        default: return t('loading')
+      }
+    }
+
+    function ProgressBar({ progress, label }) {
+      const percent = Math.max(0, Math.min(100, Math.round(Number.isFinite(progress?.percent) ? progress.percent : 0)))
+      return h(
+        'div',
+        {
+          style: STYLE.progressWrap,
+          role: 'progressbar',
+          'aria-valuemin': 0,
+          'aria-valuemax': 100,
+          'aria-valuenow': percent,
+          'aria-label': label,
+        },
+        h(
+          'div',
+          { style: STYLE.progressHeader },
+          h('span', { style: STYLE.grow }, label),
+          h('span', { style: STYLE.progressPercent }, `${percent}%`),
+        ),
+        h(
+          'div',
+          { style: STYLE.progressTrack },
+          h('div', { style: { ...STYLE.progressFill, width: `${percent}%` } }),
+        ),
+      )
+    }
+
     function formatBytes(value) {
       if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) return '0 B'
       const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB']
@@ -547,7 +781,7 @@ window.__ModuleLoader__.load({
     function planSummary(plan, t) {
       const deletableAttachments = (plan.attachments || []).filter((item) => item.deletable === true)
       const keptAttachments = (plan.attachments || []).length - deletableAttachments.length
-      const hasOpen = (plan.sessions || []).some((session) => session.open === true)
+      const hasOpen = (plan.sessions || []).some((session) => (typeof session.willDefer === 'boolean' ? session.willDefer : session.open === true))
       const subagents = plan.subagents || []
       const worktrees = plan.worktrees || []
       const cleanWorktrees = worktrees.filter((wt) => wt.deletableByDefault === true)
@@ -1037,6 +1271,7 @@ window.__ModuleLoader__.load({
 
       function OrphanMaintenanceCard({ disabled, onCleaned }) {
         const [scanning, setScanning] = useState(false)
+        const [scanProgress, setScanProgress] = useState(null)
         const [scan, setScan] = useState(null)
         const [checked, setChecked] = useState(() => new Set())
         const [confirming, setConfirming] = useState(false)
@@ -1055,12 +1290,22 @@ window.__ModuleLoader__.load({
           const controller = new AbortController()
           abortRef.current = controller
           setScanning(true)
+          setScanProgress({ percent: 2, stage: 'init' })
           setError(null)
           setConfirming(false)
           setReport(null)
           try {
-            const value = await callApi('scan-orphans', {}, { signal: controller.signal, timeoutMs: 180000 })
+            const value = await callApiStream('scan-orphans', {}, {
+              signal: controller.signal,
+              timeoutMs: 180000,
+              onProgress: (progress) => {
+                if (abortRef.current === controller) setScanProgress(progress)
+              },
+            })
             if (abortRef.current !== controller) return
+            setScanProgress({ percent: 100, stage: 'done' })
+            await waitBriefly(180, controller.signal)
+            if (abortRef.current !== controller || controller.signal.aborted) return
             setScan(value)
             const initialChecked = new Set()
             for (const key of ORPHAN_ORDER) {
@@ -1074,6 +1319,7 @@ window.__ModuleLoader__.load({
           } finally {
             if (abortRef.current === controller) {
               setScanning(false)
+              setScanProgress(null)
               abortRef.current = null
             }
           }
@@ -1174,6 +1420,12 @@ window.__ModuleLoader__.load({
             'div',
             { style: STYLE.cardBody },
             h('div', { style: { ...STYLE.meta, padding: '8px 0 4px' } }, t('orphanIntro')),
+            scanning && scanProgress !== null
+              ? h(ProgressBar, {
+                  progress: scanProgress,
+                  label: formatProgressLabel(scanProgress, t),
+                })
+              : null,
             error ? h('div', { style: { ...STYLE.error, paddingBottom: 6 } }, error) : null,
             report !== null
               ? h(
@@ -1268,6 +1520,8 @@ window.__ModuleLoader__.load({
 
       function CleanupPage() {
         const [phase, setPhase] = useState('loading')
+        const [refreshing, setRefreshing] = useState(false)
+        const [loadProgress, setLoadProgress] = useState(null)
         const [loadError, setLoadError] = useState(null)
         const [unsupportedBackend, setUnsupportedBackend] = useState(null)
         const [sessions, setSessions] = useState([])
@@ -1284,6 +1538,9 @@ window.__ModuleLoader__.load({
         const [openingId, setOpeningId] = useState(null)
         const [openError, setOpenError] = useState(null)
 
+        const phaseRef = useRef('loading')
+        useEffect(() => { phaseRef.current = phase }, [phase])
+
         const loadSeq = useRef(0)
         const prepareSeq = useRef(0)
         const loadAbort = useRef(null)
@@ -1298,19 +1555,39 @@ window.__ModuleLoader__.load({
           setActionError(null)
         }, [])
 
-        const load = useCallback(async () => {
+        const load = useCallback(async (options = {}) => {
+          const manual = options !== null && typeof options === 'object' && options.manual === true
+          const keepRowsVisible = manual && phaseRef.current === 'ready'
           const seq = ++loadSeq.current
           cancelConfirm()
           loadAbort.current?.abort()
           const controller = new AbortController()
           loadAbort.current = controller
-          setPhase('loading')
           setLoadError(null)
           setOpenError(null)
           setNotice(null)
+          setLoadProgress({ percent: 5, stage: 'list-check' })
+          if (keepRowsVisible) {
+            setRefreshing(true)
+          } else {
+            setRefreshing(false)
+            setPhase('loading')
+            phaseRef.current = 'loading'
+          }
           try {
-            const value = await callApi('list', {}, { signal: controller.signal, timeoutMs: 60000 })
+            const value = await callApiStream('list', {}, {
+              signal: controller.signal,
+              timeoutMs: 60000,
+              onProgress: (progress) => {
+                if (seq === loadSeq.current) setLoadProgress(progress)
+              },
+            })
             if (seq !== loadSeq.current) return
+            setLoadProgress({ percent: 100, stage: 'done' })
+            if (manual) {
+              await waitBriefly(220, controller.signal)
+              if (seq !== loadSeq.current || controller.signal.aborted) return
+            }
             const list = Array.isArray(value.sessions) ? value.sessions : []
             if (Array.isArray(value.pendingIds)) addDeferredIds(value.pendingIds)
             setUnsupportedBackend(value.unsupportedBackend || null)
@@ -1324,9 +1601,15 @@ window.__ModuleLoader__.load({
               return next
             })
             setPhase('ready')
+            phaseRef.current = 'ready'
+            setRefreshing(false)
+            setLoadProgress(null)
           } catch (error) {
             if (seq !== loadSeq.current) return
+            setRefreshing(false)
+            setLoadProgress(null)
             setPhase('error')
+            phaseRef.current = 'error'
             setLoadError(messageOf(error))
           } finally {
             if (loadAbort.current === controller) loadAbort.current = null
@@ -1599,7 +1882,12 @@ window.__ModuleLoader__.load({
                   style: { ...STYLE.button, ...(sortMode === 'time' ? STYLE.primary : {}) },
                   onClick: () => setSortMode('time'),
                 }, t('sortTime')),
-                h('button', { type: 'button', style: STYLE.button, disabled: deleting, onClick: load }, t('refresh')),
+                h('button', {
+                  type: 'button',
+                  style: { ...STYLE.button, ...(deleting || refreshing || phase === 'loading' ? STYLE.disabled : {}) },
+                  disabled: deleting || refreshing || phase === 'loading',
+                  onClick: () => load({ manual: true }),
+                }, refreshing || phase === 'loading' ? t('refreshing') : t('refresh')),
               ),
             ),
 
@@ -1629,6 +1917,12 @@ window.__ModuleLoader__.load({
             h(
               'div',
               { style: STYLE.cardBody },
+              refreshing && loadProgress !== null
+                ? h(ProgressBar, {
+                    progress: loadProgress,
+                    label: formatProgressLabel(loadProgress, t),
+                  })
+                : null,
               notice ? h('div', { style: { ...STYLE.warn, paddingTop: 8 } }, notice) : null,
               actionError && pendingConfirm === null
                 ? h('div', { style: { ...STYLE.error, paddingTop: 8 } }, actionError)
@@ -1645,11 +1939,16 @@ window.__ModuleLoader__.load({
                 : null,
 
               phase === 'loading'
-                ? h('div', { style: STYLE.empty }, t('loading'))
+                ? (loadProgress !== null
+                    ? h(ProgressBar, {
+                        progress: loadProgress,
+                        label: formatProgressLabel(loadProgress, t),
+                      })
+                    : h('div', { style: STYLE.empty }, t('loading')))
                 : phase === 'error'
                   ? h('div', { style: { padding: '12px 0' } },
                       h('div', { style: STYLE.error }, t('loadFailed', { message: loadError || '' })),
-                      h('button', { type: 'button', style: { ...STYLE.button, marginTop: 8 }, onClick: load }, t('retry')),
+                      h('button', { type: 'button', style: { ...STYLE.button, marginTop: 8 }, onClick: () => load() }, t('retry')),
                     )
                   : unsupportedBackend === 'sqlite'
                     ? h('div', { style: { ...STYLE.warn, padding: '14px 0' } }, t('sqliteUnsupported'))

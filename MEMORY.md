@@ -1,8 +1,8 @@
 # 开发记忆：会话清理插件
 
-最后更新：2026-12-16
+最后更新：2026-12-23
 
-当前版本：`2.1.0`（在 `2.0.0` 基础上加入 `0.2.2-rc.5+` 兼容修复、子代理级联、`dsh-rewind-plugin` 快照清理、Harness Git Worktree/分支清理、孤儿残留维护与 SQLite 后端防呆）
+当前版本：`2.1.1`（在 `2.1.0` 基础上修复“归档后立即删除仍残留在侧边栏”的问题：删前自动卸载空闲内存会话并串行清理 `session_projcache` 的 `detach` 写入）
 
 本文件记录已确认的架构决策、精简边界与验证基线。下次修改前先读这里，再查看 `OPTIMIZATION_PLAN.md`。
 
@@ -31,11 +31,18 @@ DeepSeek Harness 的轻量级会话清理插件，定位为**类网页端删除�
 - **回退快照清理**：删除主会话与子代理时同步移除 `<DSH_HOME>/rewind-snapshots/<sessionId>`（检验防穿越与 symlink）。
 - **SQLite 持久化后端防呆**：检测到 `SqliteSessionPersistence` 或 `<sessions>/.segments/sessions.sqlite` 时，`list` 返回 `unsupportedBackend: 'sqlite'`，`prepare`/`scan-orphans`/`clean-orphans` 拒绝执行并返回 `409 sqlite-backend-unsupported`。
 
+## 2.1.1 新增修复（归档后立即删除零残留）
+
+- **根因**：`SessionController` 会话归档后不会卸载 `ctx.agents` / `ctx.sessions` 中的空闲实例，旧版看到 `isSessionOpen === true` 就跳过 `detachSession`/`unarchiveSession` 并写入 `session-cleaner-pending.json`，导致侧边栏显示灰色僵尸项直到重启。
+- **删前干净卸载**：在 `resolveSessionDirectoryResult` 与前置 `logManifestHash` 校验通过且确认 `!isAgentRunning` 后，优先尝试显式 `dispose` 接口，否则通过 `ctx.reflect._getImpl()`（绕过 Cordis `getTraceable` 的 `ctx` 重绑）与 `ctx.get()`、`ctx[Symbol.for('cordis.root')]`、`ctx.registry` 扫描各 Fiber 的 `_disposables`（匹配 `Symbol.for('cordis.effect')` 标签 `agentLoop.lifecycle(<id>)`，兜底 `agentLoop.scope(<id>)`），禁止读取未注入的 `ctx.root`；在 10s 超时保护下执行完整有序 teardown，卸载成功且已不在 `ctx.sessions`/`ctx.agents` 中时立即完成 `detachSession`/`unarchiveSession`/`unpinSession`，无需重启。
+- **规避 `session_projcache` `detach` 写入竞态**：`session/disposed` 会异步触发 `flushSoft('detach')` → `table.put(id, ...)`；因此已卸载会话调用 `removeProjectionCache(..., { forceDomainDelete: true })`（即使 `lstat` 暂时为 `ENOENT` 也先执行 `table.delete(id)` 串行排在 `put` 之后），并跳过卸载后的检查点字节数与日志清单哈希比对。
+- **前后端提示与回退兼容**：`prepare` 条目新增 `willDefer`（仅在 `open && !canUnloadOpenSession` 时为 `true`），`client.js` 据此决定是否显示延迟收尾提示；无法卸载时仍无缝回退 `session-cleaner-pending.json`。
+
 ## 不可破坏的安全约束
 
 - **绝不触碰工作区文件与目录**：所有删除路径仅来自白名单推导（`<DSH_HOME>/sessions`、`<DSH_HOME>/storages/session_projcache/sessions`、`<DSH_HOME>/attachments/v1`、`spillStore.root` / `tmpdir()/dsh-spill-*`）。
 - **Host 拥有唯一路径权威**：浏览器只提交会话 ID、单次 `confirmToken` 和 `confirmed: true`。
-- **只处理已归档会话**：运行中（`agent.status === 'running'`）拒绝删除；已加载但空闲（`open`）可立即删文件，记账写入 `pending` 延后到下次启动收尾。
+- **只处理已归档会话**：运行中（`agent.status === 'running'`）拒绝删除；已加载但空闲（`open`）的会话优先在删前卸载并立即完成记账，卸载不可用或失败时写入 `pending` 延后到下次启动收尾。
 - **严格校验与防穿越**：`isSafeSessionId`、`assertOwnedSessionDirectory`、`hasSymlinkAncestor`、附件仅认 `sha256:<64hex>`、spill 仅认对应 `session-<sha256[0..12]>`。
 - **删除顺序**：先定位并校验日志目录（仅 `ENOENT` 为缺失，`EACCES`/`EPERM`/I/O 为错误并保留检查点与归档记录），再删检查点与日志；日志全部确定后再更新记账并清理独占附件与溢出目录。批量部分失败时，存活会话引用的附件与溢出目录必须保留。
 - **确认 token 防并发与防篡改**：`prepare` 生成短期单次 `confirmToken`，绑定会话 revision、日志清单摘要、检查点、附件与溢出目录；执行时加锁并重新推导核对。
@@ -61,18 +68,18 @@ DeepSeek Harness 的轻量级会话清理插件，定位为**类网页端删除�
 
 ## API 概览（`POST /dsh-session-cleaner/api`）
 
-- `list`：返回已归档会话列表（不含 `pending` 中项，附带派生子代理数量与体积）、`pendingIds` 与总字节数（SQLite 后端返回 `unsupportedBackend: 'sqlite'`）。
+- `list`：返回已归档会话列表（不含 `pending` 中项，附带派生子代理数量与体积）、`pendingIds` 与总字节数（SQLite 后端返回 `unsupportedBackend: 'sqlite'`）。传入 `stream: true` 时以 NDJSON（`application/x-ndjson`）实时流式推送进度事件（`progress` → `result`）。
 - `prepare`：输入 `{ ids }`，级联子代理并拦截已 `pending` / 未归档 / 运行中会话（含运行中子代理），返回待删会话/子代理/附件/溢出目录/回退快照/Worktree 摘要、统计与单次 `confirmToken`。
 - `delete`：输入 `{ ids, confirmToken, confirmed: true, forceDirtyWorktrees? }`，返回简洁清理报告。
-- `scan-orphans`：扫描 7 类孤儿残留与可重建缓存，签发分类确认 `confirmToken`。
+- `scan-orphans`：扫描 7 类孤儿残留与可重建缓存，签发分类确认 `confirmToken`。传入 `stream: true` 时以 NDJSON 实时流式推送各阶段进度与附件/临时目录计数（`progress` → `result`）。
 - `clean-orphans`：输入 `{ categories, confirmToken, confirmed: true }`，在清理锁内校验分类指纹并清理。
 
 ## 验证基线
 
 ```text
-npm test -> 30 项通过（1 个测试组 + 29 个子用例），0 失败，0 跳过
+npm test -> 36 项通过（1 个测试组 + 35 个子用例），0 失败，0 跳过
 node --check lib/worktrees.js / index.js / client.js / test/cleanup.test.mjs -> 通过
-npm pack --dry-run -> 10 个文件（dsh-session-cleaner-thao712@2.1.0）
+npm pack --dry-run -> 10 个文件（dsh-session-cleaner-thao712@2.1.1）
 git diff --check -> 通过
 ```
 

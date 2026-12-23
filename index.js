@@ -73,6 +73,9 @@ const LEGACY_JOURNAL_FILE = 'session-cleaner-journal.json'
 const LEGACY_JOURNAL_HISTORY_DIR = 'session-cleaner-journal-history'
 const STALE_TEMP_PREFIX_RE = /^dsh-(?:spill|workspace-changes|subprocess|subprocess-launch|acl-skill)-[A-Za-z0-9_-]{6,}$/
 const DEFAULT_STALE_TEMP_AGE_MS = 24 * 60 * 60 * 1000
+const CORDIS_EFFECT_SYMBOL = Symbol.for('cordis.effect')
+const CORDIS_ROOT_SYMBOL = Symbol.for('cordis.root')
+const UNLOAD_TIMEOUT_MS = 10000
 const ORPHAN_CATEGORIES = [
   'orphanSubagents',
   'orphanCheckpoints',
@@ -339,6 +342,165 @@ function isAgentRunning(ctx, id) {
 
 function isSessionOpen(ctx, id) {
   return ctx.sessions.get(id) !== undefined
+}
+
+function isAgentLoaded(ctx, id) {
+  try {
+    return ctx.agents?.get?.(id) !== undefined
+  } catch {
+    return false
+  }
+}
+
+function addFiberCandidate(fibers, seen, fiber) {
+  if (fiber === null || fiber === undefined || typeof fiber !== 'object') return
+  if (seen.has(fiber)) return
+  seen.add(fiber)
+  fibers.push(fiber)
+}
+
+function collectCandidateFibers(ctx) {
+  const fibers = []
+  const seen = new Set()
+  const getService = typeof ctx?.get === 'function' ? (name) => ctx.get(name) : () => undefined
+  const getImpl = typeof ctx?.reflect?._getImpl === 'function'
+    ? (name) => ctx.reflect._getImpl(name)
+    : () => undefined
+  for (const serviceName of ['sessionController', 'subagents', 'subagentManager', 'agentLoop']) {
+    try {
+      addFiberCandidate(fibers, seen, getImpl(serviceName)?.ctx?.fiber)
+    } catch {
+      /* optional service impl unavailable */
+    }
+    try {
+      addFiberCandidate(fibers, seen, getService(serviceName)?.ctx?.fiber)
+    } catch {
+      /* optional service unavailable */
+    }
+  }
+  try {
+    addFiberCandidate(fibers, seen, ctx?.fiber)
+  } catch {
+    /* optional caller fiber unavailable */
+  }
+  try {
+    addFiberCandidate(fibers, seen, ctx?.[CORDIS_ROOT_SYMBOL]?.fiber)
+  } catch {
+    /* optional root fiber unavailable */
+  }
+  try {
+    const registry = ctx?.registry
+    if (registry !== null && typeof registry === 'object' && typeof registry.values === 'function') {
+      for (const runtime of registry.values()) {
+        const runtimeFibers = runtime?.fibers
+        if (runtimeFibers !== null && runtimeFibers !== undefined && typeof runtimeFibers[Symbol.iterator] === 'function') {
+          for (const fiber of runtimeFibers) {
+            addFiberCandidate(fibers, seen, fiber)
+          }
+        }
+      }
+    }
+  } catch {
+    /* optional Cordis registry unavailable */
+  }
+  return fibers
+}
+
+function findEffectDisposer(fiber, targetLabel) {
+  const disposables = fiber?._disposables
+  if (disposables === null || disposables === undefined || typeof disposables[Symbol.iterator] !== 'function') {
+    return undefined
+  }
+  for (const disposable of disposables) {
+    if (typeof disposable === 'function' && disposable[CORDIS_EFFECT_SYMBOL]?.label === targetLabel) {
+      return disposable
+    }
+  }
+  return undefined
+}
+
+function findAgentLifecycleDisposer(ctx, id) {
+  const fibers = collectCandidateFibers(ctx)
+  const lifecycleLabel = `agentLoop.lifecycle(${id})`
+  for (const fiber of fibers) {
+    const disposer = findEffectDisposer(fiber, lifecycleLabel)
+    if (disposer !== undefined) return disposer
+  }
+  const scopeLabel = `agentLoop.scope(${id})`
+  for (const fiber of fibers) {
+    const disposer = findEffectDisposer(fiber, scopeLabel)
+    if (disposer !== undefined) return disposer
+  }
+  return undefined
+}
+
+function canUnloadOpenSession(ctx, id) {
+  if (typeof ctx.agents?.dispose === 'function') return true
+  try {
+    if (typeof ctx.agents?.get?.(id)?.dispose === 'function') return true
+  } catch {
+    /* ignore lookup errors */
+  }
+  return findAgentLifecycleDisposer(ctx, id) !== undefined
+}
+
+async function withTimeout(promise, ms, label) {
+  let timer
+  try {
+    return await Promise.race([
+      Promise.resolve(promise),
+      new Promise((_, reject) => {
+        timer = setTimeout(() => {
+          reject(new Error(`${label} timed out after ${ms}ms`))
+        }, ms)
+      }),
+    ])
+  } finally {
+    if (timer !== undefined) clearTimeout(timer)
+  }
+}
+
+async function unloadOpenSession(ctx, id) {
+  if (isAgentRunning(ctx, id)) {
+    return { unloaded: false, reason: 'running' }
+  }
+  if (!isSessionOpen(ctx, id) && !isAgentLoaded(ctx, id)) {
+    return { unloaded: true, reason: 'already-unloaded' }
+  }
+  let action
+  if (typeof ctx.agents?.dispose === 'function') {
+    action = () => ctx.agents.dispose(id)
+  } else {
+    let agentDispose
+    try {
+      const agent = ctx.agents?.get?.(id)
+      if (typeof agent?.dispose === 'function') agentDispose = () => agent.dispose()
+    } catch {
+      agentDispose = undefined
+    }
+    if (agentDispose !== undefined) {
+      action = agentDispose
+    } else {
+      const disposer = findAgentLifecycleDisposer(ctx, id)
+      if (disposer !== undefined) action = () => disposer()
+    }
+  }
+  if (action === undefined) {
+    return { unloaded: false, reason: 'unavailable' }
+  }
+  let caughtError
+  try {
+    await withTimeout(action(), UNLOAD_TIMEOUT_MS, `unloading Session ${id}`)
+  } catch (error) {
+    caughtError = error
+  }
+  if (!isSessionOpen(ctx, id) && !isAgentLoaded(ctx, id)) {
+    return { unloaded: true }
+  }
+  if (caughtError !== undefined) {
+    return { unloaded: false, reason: 'failed', error: caughtError }
+  }
+  return { unloaded: false, reason: 'still-loaded' }
 }
 
 function isSafeSessionId(id) {
@@ -658,40 +820,48 @@ async function indexRemainingSessions(ctx, snapshots, warnings, options = {}) {
   const worktreeRefs = new Set()
   let unreadable = false
   let index = 0
+  let completed = 0
   const workers = Array.from({ length: Math.min(4, snapshots.length) }, async () => {
     while (index < snapshots.length) {
       const current = snapshots[index]
       index += 1
-      let result
       try {
-        const live = ctx.sessions.get(current.header.id)
-        if (live !== undefined && typeof live.snapshotEvents === 'function') {
-          const events = live.snapshotEvents()
-          if (events.length >= MAX_EVENTS_PER_SESSION) {
-            throw new Error(`live event log reaches the ${MAX_EVENTS_PER_SESSION}-event scan limit`)
+        let result
+        try {
+          const live = ctx.sessions.get(current.header.id)
+          if (live !== undefined && typeof live.snapshotEvents === 'function') {
+            const events = live.snapshotEvents()
+            if (events.length >= MAX_EVENTS_PER_SESSION) {
+              throw new Error(`live event log reaches the ${MAX_EVENTS_PER_SESSION}-event scan limit`)
+            }
+            const inherited = typeof live.inheritedEventCount === 'number' ? live.inheritedEventCount : 0
+            result = { ...extractEventArtifacts(events, inherited), truncated: false }
+          } else {
+            result = await scanSessionEvents(ctx, current.header.id, current.revision)
           }
-          const inherited = typeof live.inheritedEventCount === 'number' ? live.inheritedEventCount : 0
-          result = { ...extractEventArtifacts(events, inherited), truncated: false }
-        } else {
-          result = await scanSessionEvents(ctx, current.header.id, current.revision)
+        } catch (error) {
+          unreadable = true
+          warnings.push(`Session ${current.header.id}: its event log could not be read (${formatError(error)}); ${options.reason ?? 'referenced artifacts cannot be proven unreferenced and will be kept.'}`)
+          continue
         }
-      } catch (error) {
-        unreadable = true
-        warnings.push(`Session ${current.header.id}: its event log could not be read (${formatError(error)}); ${options.reason ?? 'referenced artifacts cannot be proven unreferenced and will be kept.'}`)
-        continue
-      }
-      if (result.truncated === true) {
-        unreadable = true
-        warnings.push(`Session ${current.header.id}: its event log exceeds ${MAX_EVENTS_PER_SESSION} events; ${options.reason ?? 'referenced artifacts cannot be proven unreferenced and will be kept.'}`)
-        continue
-      }
-      for (const attachmentId of result.attachments.keys()) {
-        const users = referenced.get(attachmentId)
-        if (users === undefined) referenced.set(attachmentId, new Set([current.header.id]))
-        else users.add(current.header.id)
-      }
-      for (const wtPath of result.worktreeRefs) {
-        worktreeRefs.add(wtPath)
+        if (result.truncated === true) {
+          unreadable = true
+          warnings.push(`Session ${current.header.id}: its event log exceeds ${MAX_EVENTS_PER_SESSION} events; ${options.reason ?? 'referenced artifacts cannot be proven unreferenced and will be kept.'}`)
+          continue
+        }
+        for (const attachmentId of result.attachments.keys()) {
+          const users = referenced.get(attachmentId)
+          if (users === undefined) referenced.set(attachmentId, new Set([current.header.id]))
+          else users.add(current.header.id)
+        }
+        for (const wtPath of result.worktreeRefs) {
+          worktreeRefs.add(wtPath)
+        }
+      } finally {
+        completed += 1
+        if (typeof options.onProgress === 'function') {
+          options.onProgress(completed, snapshots.length)
+        }
       }
     }
   })
@@ -778,7 +948,8 @@ async function removeSpillDirectory(ctx, entry) {
  * Deletion primitives (strictly scoped to Harness internal storage)
  * ------------------------------------------------------------------------- */
 
-async function removeProjectionCache(ctx, id, warnings, expectedBytes) {
+async function removeProjectionCache(ctx, id, warnings, expectedBytes, options = {}) {
+  const forceDomainDelete = options.forceDomainDelete === true
   const path = projectionCachePath(id)
   if (await hasSymlinkAncestor(path, join(homeDirectory(), 'storages'))) {
     const error = new Error('path crosses a symlink or junction')
@@ -786,31 +957,36 @@ async function removeProjectionCache(ctx, id, warnings, expectedBytes) {
     return { status: 'failed', removed: false, bytes: 0, path, error }
   }
   const statResult = await lstatResult(path)
+  let bytes = 0
   if (statResult.error !== undefined) {
     if (errorCode(statResult.error) === 'ENOENT') {
-      return { status: 'missing', removed: false, bytes: 0, path }
+      if (!forceDomainDelete) {
+        return { status: 'missing', removed: false, bytes: 0, path }
+      }
+    } else {
+      return {
+        status: 'failed',
+        removed: false,
+        bytes: 0,
+        path,
+        error: new Error(`cannot inspect checkpoint: ${describeFsError(statResult.error)}`),
+      }
     }
-    return {
-      status: 'failed',
-      removed: false,
-      bytes: 0,
-      path,
-      error: new Error(`cannot inspect checkpoint: ${describeFsError(statResult.error)}`),
+  } else {
+    const info = statResult.info
+    if (!info.isFile() || info.isSymbolicLink()) {
+      return {
+        status: 'failed',
+        removed: false,
+        bytes: 0,
+        path,
+        error: new Error('checkpoint is not a regular file'),
+      }
     }
-  }
-  const info = statResult.info
-  if (!info.isFile() || info.isSymbolicLink()) {
-    return {
-      status: 'failed',
-      removed: false,
-      bytes: 0,
-      path,
-      error: new Error('checkpoint is not a regular file'),
+    bytes = info.size
+    if (typeof expectedBytes === 'number' && bytes !== expectedBytes) {
+      return { status: 'changed', removed: false, bytes: 0, path }
     }
-  }
-  const bytes = info.size
-  if (typeof expectedBytes === 'number' && bytes !== expectedBytes) {
-    return { status: 'changed', removed: false, bytes: 0, path }
   }
   let domainRemoved = false
   try {
@@ -828,6 +1004,12 @@ async function removeProjectionCache(ctx, id, warnings, expectedBytes) {
   if (injected !== undefined) {
     fileError = injected
   } else {
+    if (bytes === 0 && forceDomainDelete) {
+      const afterInfo = await lstatSafe(path)
+      if (afterInfo !== undefined && afterInfo.isFile() && !afterInfo.isSymbolicLink()) {
+        bytes = afterInfo.size
+      }
+    }
     try {
       await unlink(path)
       fileRemoved = true
@@ -1460,8 +1642,11 @@ function completePlanToken(record) {
  * Core operations: list, prepare, delete
  * ------------------------------------------------------------------------- */
 
-async function listArchived(ctx) {
+async function listArchived(ctx, onProgress) {
+  const emit = typeof onProgress === 'function' ? onProgress : () => {}
+  emit(10, 'list-check')
   if (await isSqlitePersistence(ctx)) {
+    emit(100, 'done')
     return {
       sessions: [],
       pendingIds: [],
@@ -1474,6 +1659,7 @@ async function listArchived(ctx) {
   const archivedIds = [...registry.archivedSessionIds]
     .filter(isSafeSessionId)
     .filter((id) => !pending.has(id))
+  emit(25, 'list-sessions')
   const snapshots = await ctx.sessionPersistence.list()
   const snapshotById = new Map(snapshots.map((snapshot) => [snapshot.header.id, snapshot]))
   const { subagentsByParent } = collectSubagentDescendants(archivedIds, snapshots)
@@ -1482,6 +1668,9 @@ async function listArchived(ctx) {
     for (const sessionId of workspace.sessionIds) workspaceBySession.set(sessionId, workspace)
   }
   let titles = new Map()
+  if (archivedIds.length > 0) {
+    emit(55, 'list-titles', 0, archivedIds.length)
+  }
   try {
     const results = await ctx.sessionQuery.readTitleSnapshots(archivedIds)
     for (const result of results) {
@@ -1492,6 +1681,7 @@ async function listArchived(ctx) {
   } catch {
     titles = new Map()
   }
+  emit(88, 'list-finalize', archivedIds.length, archivedIds.length)
   const sessions = archivedIds.map((id) => {
     const snapshot = snapshotById.get(id)
     const workspace = workspaceBySession.get(id)
@@ -1516,6 +1706,7 @@ async function listArchived(ctx) {
     if (left.missing !== right.missing) return left.missing ? 1 : -1
     return right.createdAt - left.createdAt
   })
+  emit(100, 'done')
   return {
     sessions,
     pendingIds: [...pending],
@@ -1527,12 +1718,14 @@ async function inspectTargetSessionArtifact(ctx, root, id, snapshot, title, warn
   const cachePath = projectionCachePath(id)
   const cacheSize = await sizeOfFile(cachePath)
 
+  const open = isSessionOpen(ctx, id)
   const entry = {
     id,
     title,
     cwd: snapshot?.header.cwd,
     revision: snapshot?.revision,
-    open: isSessionOpen(ctx, id),
+    open,
+    willDefer: open && !canUnloadOpenSession(ctx, id),
     missing: snapshot === undefined,
     logDir: undefined,
     logBytes: 0,
@@ -1868,7 +2061,7 @@ async function removeSingleSessionLogAndCheckpoint(ctx, root, session, report, f
     return { removed: false }
   }
 
-  const wasOpen = isSessionOpen(ctx, id)
+  const initiallyLoaded = isSessionOpen(ctx, id) || isAgentLoaded(ctx, id)
   let logResolution
   if (session.missing === true) {
     logResolution = { missing: true }
@@ -1891,10 +2084,58 @@ async function removeSingleSessionLogAndCheckpoint(ctx, root, session, report, f
     return { removed: false }
   }
 
-  const expectedProjectionBytes = session.projectionCache?.exists === true
+  let unloaded = false
+  if (initiallyLoaded) {
+    if (logResolution.missing !== true && typeof session.logManifestHash === 'string') {
+      try {
+        assertOwnedSessionDirectory(root, logResolution.directory, id)
+        const preInfo = await lstatResult(logResolution.directory)
+        if (preInfo.error !== undefined) {
+          throw new Error(`cannot inspect the Session log directory: ${describeFsError(preInfo.error)}`)
+        }
+        if (!preInfo.info.isDirectory() || preInfo.info.isSymbolicLink()) {
+          throw new Error('refusing to delete a Session directory that is not a real directory')
+        }
+        if (await hasSymlinkAncestor(logResolution.directory, root)) {
+          throw new Error('refusing to delete a Session directory reached through a symlink or junction')
+        }
+        const preStats = await scanLogDirectory(logResolution.directory)
+        if (preStats.complete !== true) {
+          throw new Error(`refusing to delete a Session directory that changed or could not be fully scanned: ${preStats.errors[0] ?? 'unknown scan error'}`)
+        }
+        if (preStats.manifestHash !== session.logManifestHash) {
+          throw new Error('the Session log changed after confirmation was prepared; try again')
+        }
+      } catch (error) {
+        failedSessions.add(id)
+        report.errors.push({ scope: 'session-log', id, message: formatError(error) })
+        return { removed: false }
+      }
+    }
+    const unload = await unloadOpenSession(ctx, id)
+    if (unload.reason === 'running') {
+      failedSessions.add(id)
+      report.errors.push({ scope: 'session-live', id, message: 'The Session started running before deletion; its log was kept.' })
+      return { removed: false }
+    }
+    if (unload.unloaded === true) {
+      unloaded = true
+    } else if (unload.error !== undefined) {
+      report.warnings.push(`Session ${id}: could not unload live Session before deletion (${formatError(unload.error)}); archive bookkeeping will finalize on the next Harness start.`)
+    }
+  }
+
+  const wasOpen = isSessionOpen(ctx, id)
+  const expectedProjectionBytes = !unloaded && session.projectionCache?.exists === true
     ? session.projectionCache.bytes
     : undefined
-  const projection = await removeProjectionCache(ctx, id, report.warnings, expectedProjectionBytes)
+  const projection = await removeProjectionCache(
+    ctx,
+    id,
+    report.warnings,
+    expectedProjectionBytes,
+    { forceDomainDelete: unloaded },
+  )
   if (projection.removed) {
     report.projection.removed += 1
     report.projection.bytes += projection.bytes
@@ -1908,7 +2149,12 @@ async function removeSingleSessionLogAndCheckpoint(ctx, root, session, report, f
     counterBucket.missing += 1
   } else {
     try {
-      const removal = await removeSessionDirectory(root, logResolution.directory, id, session.logManifestHash)
+      const removal = await removeSessionDirectory(
+        root,
+        logResolution.directory,
+        id,
+        unloaded ? undefined : session.logManifestHash,
+      )
       if (removal.removed) {
         report.logs.removed += 1
         report.logs.bytes += removal.bytes
@@ -2278,7 +2524,7 @@ async function scanOrphanRewinds(ctx, allKnownIds) {
   return items
 }
 
-async function scanOrphanAttachments(ctx, snapshots, warnings) {
+async function scanOrphanAttachments(ctx, snapshots, warnings, onProgress) {
   const attachmentRoot = join(homeDirectory(), 'attachments', 'v1')
   const byId = new Map()
   for (const sub of ['objects', 'file-objects', 'files']) {
@@ -2321,6 +2567,7 @@ async function scanOrphanAttachments(ctx, snapshots, warnings) {
   }
   const indexed = await indexRemainingSessions(ctx, snapshots, warnings, {
     reason: 'attachments cannot be proven unreferenced and were skipped.',
+    onProgress,
   })
   if (indexed.unreadable) {
     return { items: [], verified: false }
@@ -2364,7 +2611,7 @@ async function scanRequestImageCache() {
   return items
 }
 
-async function scanStaleTempDirs(ctx) {
+async function scanStaleTempDirs(ctx, onProgress) {
   const tempHook = testHook('tempRoot')
   const tempBase = resolve(typeof tempHook === 'function' ? tempHook() : tmpdir())
   const ageHook = testHook('staleTempAgeMs')
@@ -2388,7 +2635,13 @@ async function scanStaleTempDirs(ctx) {
   } catch {
     return items
   }
+  const totalEntries = entries.length
+  let processed = 0
   for (const entry of entries) {
+    processed += 1
+    if (typeof onProgress === 'function') {
+      onProgress(processed, totalEntries)
+    }
     if (!entry.isDirectory() || entry.isSymbolicLink() || !STALE_TEMP_PREFIX_RE.test(entry.name)) continue
     const full = join(tempBase, entry.name)
     if (activeSpillRoot !== undefined && samePath(full, activeSpillRoot)) continue
@@ -2430,8 +2683,10 @@ async function scanLegacyJournals() {
   return items
 }
 
-async function buildOrphanScan(ctx) {
+async function buildOrphanScan(ctx, onProgress) {
+  const emit = typeof onProgress === 'function' ? onProgress : () => {}
   await assertJsonlPersistence(ctx)
+  emit(5, 'init')
   const snapshots = await ctx.sessionPersistence.list()
   const snapshotById = new Map(snapshots.map((snapshot) => [snapshot.header.id, snapshot]))
   const registry = ctx.workspaceRegistry
@@ -2462,6 +2717,7 @@ async function buildOrphanScan(ctx) {
     }
   }
 
+  emit(10, 'subagents', 0, orphanSubIds.length)
   const subagentCollector = {
     attachments: new Map(),
     unreadable: new Set(),
@@ -2471,21 +2727,35 @@ async function buildOrphanScan(ctx) {
   let subLogBytes = 0
   let subProjBytes = 0
   let subRewindBytes = 0
-  for (const id of orphanSubIds) {
+  for (let i = 0; i < orphanSubIds.length; i += 1) {
+    const id = orphanSubIds[i]
     const inspected = await inspectTargetSessionArtifact(ctx, root, id, snapshotById.get(id), undefined, warnings, subagentCollector)
     orphanSubagentSessions.push(inspected.entry)
     subLogBytes += inspected.logBytes
     subProjBytes += inspected.projectionBytes
     subRewindBytes += inspected.rewindBytes
+    emit(10 + ((i + 1) / orphanSubIds.length) * 15, 'subagents', i + 1, orphanSubIds.length)
   }
   const orphanSubagentSpills = orphanSubIds.length > 0 ? await findSpillDirectories(ctx, orphanSubIds) : []
   const subSpillBytes = orphanSubagentSpills.reduce((sum, s) => sum + s.bytes, 0)
 
+  emit(28, 'checkpoints')
   const checkpoints = await scanOrphanCheckpoints(ctx, allKnownIds, warnings)
+  emit(35, 'rewinds')
   const rewinds = await scanOrphanRewinds(ctx, allKnownIds)
-  const orphanAttachmentsResult = await scanOrphanAttachments(ctx, snapshots, warnings)
+  emit(42, 'attachments', 0, snapshots.length)
+  const orphanAttachmentsResult = await scanOrphanAttachments(ctx, snapshots, warnings, (done, total) => {
+    const ratio = total > 0 ? done / total : 1
+    emit(42 + ratio * 38, 'attachments', done, total)
+  })
+  emit(82, 'requestImages')
   const requestImages = await scanRequestImageCache()
-  const staleTempDirs = await scanStaleTempDirs(ctx)
+  emit(88, 'tempDirs')
+  const staleTempDirs = await scanStaleTempDirs(ctx, (done, total) => {
+    const ratio = total > 0 ? done / total : 1
+    emit(88 + ratio * 8, 'tempDirs', done, total)
+  })
+  emit(97, 'legacyJournals')
   const legacyJournals = await scanLegacyJournals()
 
   const data = {
@@ -2581,11 +2851,13 @@ function summarizeOrphanScan(scan, confirmToken) {
   }
 }
 
-async function scanOrphans(ctx) {
-  const scan = await buildOrphanScan(ctx)
+async function scanOrphans(ctx, onProgress) {
+  const emit = typeof onProgress === 'function' ? onProgress : () => {}
+  const scan = await buildOrphanScan(ctx, emit)
   const confirmToken = issueToken(orphanPlanTokens, {
     categoryFingerprints: scan.categoryFingerprints,
   })
+  emit(100, 'done')
   return summarizeOrphanScan(scan, confirmToken)
 }
 
@@ -2880,6 +3152,66 @@ function sendJson(res, status, payload) {
   res.end(JSON.stringify(payload))
 }
 
+function beginNdjsonStream(req, res) {
+  let closed = false
+  let lastStage
+  let lastPercent = -1
+  let lastEmitAt = 0
+  const markClosed = () => { closed = true }
+  res.on?.('close', markClosed)
+  req.on?.('aborted', markClosed)
+  if (!res.headersSent) {
+    res.statusCode = 200
+    res.setHeader('content-type', 'application/x-ndjson; charset=utf-8')
+    res.setHeader('cache-control', 'no-store')
+    res.setHeader('x-accel-buffering', 'no')
+    res.flushHeaders?.()
+  }
+  const writeLine = (obj) => {
+    if (closed || res.writableEnded || res.destroyed) return
+    try {
+      res.write(`${JSON.stringify(obj)}\n`)
+    } catch {
+      closed = true
+    }
+  }
+  return {
+    progress(percent, stage, current, total) {
+      const clamped = Math.max(0, Math.min(100, Math.round(Number.isFinite(percent) ? percent : 0)))
+      const now = Date.now()
+      const stageChanged = stage !== lastStage
+      if (!stageChanged && clamped < 100 && clamped === lastPercent && now - lastEmitAt < 60) return
+      if (!stageChanged && clamped < 100 && now - lastEmitAt < 60) return
+      lastStage = stage
+      lastPercent = clamped
+      lastEmitAt = now
+      const event = { type: 'progress', percent: clamped, stage }
+      if (typeof current === 'number' && Number.isFinite(current)) event.current = current
+      if (typeof total === 'number' && Number.isFinite(total)) event.total = total
+      writeLine(event)
+    },
+    finishOk(value) {
+      if (closed || res.writableEnded || res.destroyed) return
+      closed = true
+      try {
+        res.end(`${JSON.stringify({ type: 'result', ok: true, value })}\n`)
+      } catch {
+        /* client disconnected */
+      }
+    },
+    finishError(error) {
+      if (closed || res.writableEnded || res.destroyed) return
+      closed = true
+      const code = error instanceof HttpError ? error.code : 'internal-error'
+      try {
+        res.end(`${JSON.stringify({ type: 'result', ok: false, error: { code, message: formatError(error) } })}\n`)
+      } catch {
+        /* client disconnected */
+      }
+    },
+  }
+}
+
 async function readJsonBody(req) {
   let size = 0
   const chunks = []
@@ -2952,6 +3284,15 @@ export function apply(ctx) {
       }
       const op = typeof body.op === 'string' ? body.op : ''
       if (op === 'list') {
+        if (body.stream === true) {
+          const stream = beginNdjsonStream(req, res)
+          try {
+            stream.finishOk(await listArchived(ctx, stream.progress))
+          } catch (error) {
+            stream.finishError(error)
+          }
+          return
+        }
         sendJson(res, 200, { ok: true, value: await listArchived(ctx) })
         return
       }
@@ -2980,6 +3321,15 @@ export function apply(ctx) {
         return
       }
       if (op === 'scan-orphans') {
+        if (body.stream === true) {
+          const stream = beginNdjsonStream(req, res)
+          try {
+            stream.finishOk(await scanOrphans(ctx, stream.progress))
+          } catch (error) {
+            stream.finishError(error)
+          }
+          return
+        }
         sendJson(res, 200, { ok: true, value: await scanOrphans(ctx) })
         return
       }

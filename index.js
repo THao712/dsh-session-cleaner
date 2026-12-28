@@ -259,7 +259,10 @@ const worktreeHelpers = {
 }
 
 async function isSqlitePersistence(ctx) {
-  const ctorName = ctx?.sessionPersistence?.constructor?.name
+  const service = ctx?.sessionPersistence
+  if (service?.kind === 'sqlite') return true
+  if (service?.kind === 'jsonl') return false
+  const ctorName = service?.constructor?.name
   if (ctorName === 'SqliteSessionPersistence') return true
   if (ctorName === 'JsonlSessionPersistence') return false
   const dbPath = join(persistenceRoot(ctx), '.segments', 'sessions.sqlite')
@@ -267,26 +270,65 @@ async function isSqlitePersistence(ctx) {
   return info !== undefined && info.isFile() && !info.isSymbolicLink()
 }
 
-async function assertJsonlPersistence(ctx) {
-  if (await isSqlitePersistence(ctx)) {
+function persistenceCapabilities(ctx) {
+  const service = ctx?.sessionPersistence
+  if (service === undefined || service === null || typeof service.capabilities !== 'function') {
+    return undefined
+  }
+  try {
+    const caps = service.capabilities()
+    return caps !== null && typeof caps === 'object' ? caps : undefined
+  } catch {
+    return undefined
+  }
+}
+
+function supportsNativeDeletion(ctx) {
+  const caps = persistenceCapabilities(ctx)
+  return caps?.delete === true && typeof ctx?.sessionPersistence?.reserveDeletion === 'function'
+}
+
+async function unsupportedPersistenceBackend(ctx) {
+  if (supportsNativeDeletion(ctx)) return null
+  const caps = persistenceCapabilities(ctx)
+  if (caps?.delete === false) {
+    return (await isSqlitePersistence(ctx)) ? 'sqlite' : 'unsupported'
+  }
+  return (await isSqlitePersistence(ctx)) ? 'sqlite' : null
+}
+
+async function assertSupportedPersistence(ctx) {
+  const backend = await unsupportedPersistenceBackend(ctx)
+  if (backend === 'sqlite') {
     throw new HttpError(
       409,
       'sqlite-backend-unsupported',
-      'This Harness profile uses SQLite session persistence (.segments/sessions.sqlite), which Session Cleanup does not yet support.',
+      'This Harness profile uses SQLite session persistence (.segments/sessions.sqlite), which does not support deleting Sessions.',
+    )
+  }
+  if (backend === 'unsupported') {
+    throw new HttpError(
+      409,
+      'persistence-delete-unsupported',
+      'This Harness session persistence backend does not support deleting Sessions.',
     )
   }
 }
 
+function isCascadedChildOrigin(origin) {
+  return origin === 'subagent' || origin === 'side'
+}
+
 /**
- * Collect descendant Sessions whose `header.origin === 'subagent'`.
- * Manual user forks (`origin !== 'subagent'`) are never cascaded.
+ * Collect descendant Sessions whose `header.origin` is `'subagent'` or `'side'`.
+ * Manual user forks (`origin !== 'subagent' && origin !== 'side'`) are never cascaded.
  */
 function collectSubagentDescendants(rootIds, snapshots) {
   const childrenByParent = new Map()
   const snapshotBySubagentId = new Map()
   for (const snapshot of snapshots) {
     const header = snapshot?.header
-    if (header?.origin !== 'subagent') continue
+    if (!isCascadedChildOrigin(header?.origin)) continue
     if (!isSafeSessionId(header.id) || typeof header.parentSession !== 'string') continue
     let list = childrenByParent.get(header.parentSession)
     if (list === undefined) {
@@ -1060,6 +1102,84 @@ async function removeProjectionCache(ctx, id, warnings, expectedBytes, options =
   return { status: 'missing', removed: false, bytes: backupBytes, path }
 }
 
+async function stopSessionOwners(ctx, sessionIds) {
+  if (typeof ctx?.parallel !== 'function' || !Array.isArray(sessionIds) || sessionIds.length === 0) return
+  try {
+    await withTimeout(
+      ctx.parallel('workspace/session-stop', { sessionIds }),
+      UNLOAD_TIMEOUT_MS,
+      `stopping session owners for ${sessionIds.join(', ')}`,
+    )
+  } catch (error) {
+    ctx.logger?.warn?.(`session-cleaner: workspace/session-stop failed (${formatError(error)}); continuing cleanup.`)
+  }
+}
+
+function announceDeletedSessions(ctx, sessionIds) {
+  if (typeof ctx?.parallel !== 'function' || !Array.isArray(sessionIds) || sessionIds.length === 0) return
+  try {
+    Promise.resolve(ctx.parallel('workspace/session-deleted', { sessionIds })).catch((error) => {
+      ctx.logger?.warn?.(`session-cleaner: workspace/session-deleted failed (${formatError(error)}).`)
+    })
+  } catch (error) {
+    ctx.logger?.warn?.(`session-cleaner: workspace/session-deleted threw (${formatError(error)}).`)
+  }
+}
+
+async function removeSessionWithNativeReservation(ctx, root, directory, id, expectedManifestHash, fallbackBytes) {
+  let bytes = 0
+  if (directory !== undefined) {
+    assertOwnedSessionDirectory(root, directory, id)
+    const statResult = await lstatResult(directory)
+    if (statResult.error !== undefined) {
+      if (errorCode(statResult.error) === 'ENOENT') return { removed: false, reason: 'missing' }
+      throw new Error(`cannot inspect the Session log directory: ${describeFsError(statResult.error)}`)
+    }
+    const info = statResult.info
+    if (!info.isDirectory() || info.isSymbolicLink()) {
+      throw new Error('refusing to delete a Session directory that is not a real directory')
+    }
+    if (await hasSymlinkAncestor(directory, root)) {
+      throw new Error('refusing to delete a Session directory reached through a symlink or junction')
+    }
+    const stats = await scanLogDirectory(directory)
+    if (stats.complete !== true) {
+      throw new Error(`refusing to delete a Session directory that changed or could not be fully scanned: ${stats.errors[0] ?? 'unknown scan error'}`)
+    }
+    if (typeof expectedManifestHash === 'string' && stats.manifestHash !== expectedManifestHash) {
+      throw new Error('the Session log changed after confirmation was prepared; try again')
+    }
+    bytes = stats.bytes
+    const injected = injectedFsError('rm', directory)
+    if (injected !== undefined) throw injected
+  } else {
+    bytes = typeof fallbackBytes === 'number' && fallbackBytes > 0 ? fallbackBytes : 0
+  }
+
+  const reservation = await ctx.sessionPersistence.reserveDeletion(id)
+  try {
+    await reservation.delete()
+  } finally {
+    try {
+      await reservation.release()
+    } catch {
+      /* reservation already released */
+    }
+  }
+
+  if (directory !== undefined) {
+    const project = dirname(directory)
+    if (!samePath(project, resolve(root))) {
+      try {
+        await rmdir(project)
+      } catch {
+        /* another Session still uses this project directory */
+      }
+    }
+  }
+  return { removed: true, bytes }
+}
+
 async function removeSessionDirectory(root, directory, id, expectedManifestHash) {
   if (directory === undefined) return { removed: false, reason: 'missing' }
   assertOwnedSessionDirectory(root, directory, id)
@@ -1317,10 +1437,17 @@ async function finalizePending(ctx) {
         continue
       }
       try {
-        const workspace = workspaces.find((item) => item.sessionIds.includes(id))
-        if (workspace !== undefined) await workspace.detachSession(id)
+        const matched = workspaces.find((item) => item.sessionIds.includes(id))
+        if (matched !== undefined) {
+          await matched.detachSession(id)
+        } else {
+          for (const workspace of workspaces) {
+            await workspace.detachSession(id)
+          }
+        }
         await registry.unarchiveSession(id)
         await registry.unpinSession(id)
+        await removeProjectionCache(ctx, id, [], undefined, { forceDomainDelete: true }).catch(() => {})
       } catch (error) {
         remaining.push(id)
         ctx.logger?.warn?.(`session-cleaner: could not finalize pending Session ${id}: ${formatError(error)}`)
@@ -1645,13 +1772,14 @@ function completePlanToken(record) {
 async function listArchived(ctx, onProgress) {
   const emit = typeof onProgress === 'function' ? onProgress : () => {}
   emit(10, 'list-check')
-  if (await isSqlitePersistence(ctx)) {
+  const unsupportedBackend = await unsupportedPersistenceBackend(ctx)
+  if (unsupportedBackend !== null) {
     emit(100, 'done')
     return {
       sessions: [],
       pendingIds: [],
       totalBytes: 0,
-      unsupportedBackend: 'sqlite',
+      unsupportedBackend,
     }
   }
   const registry = ctx.workspaceRegistry
@@ -1738,21 +1866,28 @@ async function inspectTargetSessionArtifact(ctx, root, id, snapshot, title, warn
 
   let logBytes = 0
   if (snapshot !== undefined) {
-    const logResult = await resolveSessionDirectoryResult(root, snapshot.header, id)
-    if (logResult.directory !== undefined) {
-      entry.logDir = logResult.directory
-      const logStats = await scanLogDirectory(logResult.directory)
-      entry.logBytes = logStats.bytes
-      entry.logManifestHash = logStats.manifestHash
-      logBytes = logStats.bytes
-      if (logStats.complete !== true) {
-        warnings.push(`Session ${id}: log size could not be fully read (${logStats.errors[0] ?? 'scan incomplete'}).`)
-      }
-    } else if (logResult.error !== undefined) {
-      entry.logError = `cannot inspect the log directory: ${describeFsError(logResult.error)}`
-      warnings.push(`Session ${id}: ${entry.logError}; its archive and checkpoint records will be kept.`)
+    const isNonJsonlNative = supportsNativeDeletion(ctx) && await isSqlitePersistence(ctx)
+    if (isNonJsonlNative) {
+      logBytes = snapshot.sizeBytes ?? 0
+      entry.logBytes = logBytes
+      entry.logMissing = false
     } else {
-      entry.logMissing = true
+      const logResult = await resolveSessionDirectoryResult(root, snapshot.header, id)
+      if (logResult.directory !== undefined) {
+        entry.logDir = logResult.directory
+        const logStats = await scanLogDirectory(logResult.directory)
+        entry.logBytes = logStats.bytes
+        entry.logManifestHash = logStats.manifestHash
+        logBytes = logStats.bytes
+        if (logStats.complete !== true) {
+          warnings.push(`Session ${id}: log size could not be fully read (${logStats.errors[0] ?? 'scan incomplete'}).`)
+        }
+      } else if (logResult.error !== undefined) {
+        entry.logError = `cannot inspect the log directory: ${describeFsError(logResult.error)}`
+        warnings.push(`Session ${id}: ${entry.logError}; its archive and checkpoint records will be kept.`)
+      } else {
+        entry.logMissing = true
+      }
     }
 
     try {
@@ -1882,7 +2017,7 @@ async function resolveAttachmentsWithRemaining(ctx, attachments, remaining, excl
 }
 
 async function buildPlan(ctx, ids) {
-  await assertJsonlPersistence(ctx)
+  await assertSupportedPersistence(ctx)
   if (!Array.isArray(ids) || ids.length === 0) {
     throw new HttpError(400, 'no-sessions', 'Select at least one archived Session.')
   }
@@ -2062,9 +2197,13 @@ async function removeSingleSessionLogAndCheckpoint(ctx, root, session, report, f
   }
 
   const initiallyLoaded = isSessionOpen(ctx, id) || isAgentLoaded(ctx, id)
+  const useNative = supportsNativeDeletion(ctx)
+  const isNonJsonlNative = useNative && await isSqlitePersistence(ctx)
   let logResolution
   if (session.missing === true) {
     logResolution = { missing: true }
+  } else if (isNonJsonlNative) {
+    logResolution = { missing: false, directory: undefined }
   } else {
     logResolution = await resolveSessionDirectoryResult(root, { cwd: session.cwd }, id)
     if (logResolution.error !== undefined) {
@@ -2086,7 +2225,7 @@ async function removeSingleSessionLogAndCheckpoint(ctx, root, session, report, f
 
   let unloaded = false
   if (initiallyLoaded) {
-    if (logResolution.missing !== true && typeof session.logManifestHash === 'string') {
+    if (logResolution.missing !== true && logResolution.directory !== undefined && typeof session.logManifestHash === 'string') {
       try {
         assertOwnedSessionDirectory(root, logResolution.directory, id)
         const preInfo = await lstatResult(logResolution.directory)
@@ -2112,6 +2251,7 @@ async function removeSingleSessionLogAndCheckpoint(ctx, root, session, report, f
         return { removed: false }
       }
     }
+    await stopSessionOwners(ctx, [id])
     const unload = await unloadOpenSession(ctx, id)
     if (unload.reason === 'running') {
       failedSessions.add(id)
@@ -2123,6 +2263,8 @@ async function removeSingleSessionLogAndCheckpoint(ctx, root, session, report, f
     } else if (unload.error !== undefined) {
       report.warnings.push(`Session ${id}: could not unload live Session before deletion (${formatError(unload.error)}); archive bookkeeping will finalize on the next Harness start.`)
     }
+  } else {
+    await stopSessionOwners(ctx, [id])
   }
 
   const wasOpen = isSessionOpen(ctx, id)
@@ -2149,12 +2291,10 @@ async function removeSingleSessionLogAndCheckpoint(ctx, root, session, report, f
     counterBucket.missing += 1
   } else {
     try {
-      const removal = await removeSessionDirectory(
-        root,
-        logResolution.directory,
-        id,
-        unloaded ? undefined : session.logManifestHash,
-      )
+      const expectedHash = unloaded ? undefined : session.logManifestHash
+      const removal = useNative
+        ? await removeSessionWithNativeReservation(ctx, root, logResolution.directory, id, expectedHash, session.logBytes)
+        : await removeSessionDirectory(root, logResolution.directory, id, expectedHash)
       if (removal.removed) {
         report.logs.removed += 1
         report.logs.bytes += removal.bytes
@@ -2314,6 +2454,12 @@ async function executeDeletion(ctx, body, tokenRecord) {
     sessionScanCache.delete(id)
   }
 
+  const announcedDeletedIds = [
+    ...removedSessions.map((item) => item.session.id),
+    ...removedSubagents.map((item) => item.session.id),
+  ]
+  announceDeletedSessions(ctx, announcedDeletedIds)
+
   /* Phase 3: Protect artifacts still referenced by any Session whose log failed to delete. */
   let protectedAttachments = null
   let protectedSpills = null
@@ -2469,7 +2615,7 @@ function hasLiveSubagentChain(sessionId, ctx, snapshotById, workspaceIds, archiv
       alive = false
       break
     }
-    if (snap.header?.origin !== 'subagent') {
+    if (!isCascadedChildOrigin(snap.header?.origin)) {
       alive = true
       break
     }
@@ -2685,7 +2831,7 @@ async function scanLegacyJournals() {
 
 async function buildOrphanScan(ctx, onProgress) {
   const emit = typeof onProgress === 'function' ? onProgress : () => {}
-  await assertJsonlPersistence(ctx)
+  await assertSupportedPersistence(ctx)
   emit(5, 'init')
   const snapshots = await ctx.sessionPersistence.list()
   const snapshotById = new Map(snapshots.map((snapshot) => [snapshot.header.id, snapshot]))
@@ -2711,7 +2857,7 @@ async function buildOrphanScan(ctx, onProgress) {
   const orphanSubIds = []
   for (const snapshot of snapshots) {
     const id = snapshot.header?.id
-    if (snapshot.header?.origin !== 'subagent' || !isSafeSessionId(id)) continue
+    if (!isCascadedChildOrigin(snapshot.header?.origin) || !isSafeSessionId(id)) continue
     if (!hasLiveSubagentChain(id, ctx, snapshotById, workspaceIds, archivedIds, chainMemo)) {
       orphanSubIds.push(id)
     }
@@ -2862,7 +3008,7 @@ async function scanOrphans(ctx, onProgress) {
 }
 
 async function cleanOrphans(ctx, body, tokenRecord) {
-  await assertJsonlPersistence(ctx)
+  await assertSupportedPersistence(ctx)
   if (tokenRecord === undefined) {
     throw new HttpError(409, 'plan-required', 'Scan residuals again before cleaning.')
   }
@@ -2978,6 +3124,9 @@ async function cleanOrphans(ctx, body, tokenRecord) {
           }
         }
       }
+    }
+    if (removedSubIds.size > 0) {
+      announceDeletedSessions(ctx, [...removedSubIds])
     }
     if (removedSubIds.size > 0 && typeof ctx.sessionQuery.searchSessions === 'function') {
       Promise.resolve()

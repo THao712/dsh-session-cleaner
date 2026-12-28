@@ -1,8 +1,8 @@
 # 开发记忆：会话清理插件
 
-最后更新：2026-12-23
+最后更新：2026-12-28
 
-当前版本：`2.1.1`（在 `2.1.0` 基础上修复“归档后立即删除仍残留在侧边栏”的问题：删前自动卸载空闲内存会话并串行清理 `session_projcache` 的 `detach` 写入）
+当前版本：`2.2.0`（在 `2.1.1` 基础上完整适配 DeepSeek Harness `0.4.0-rc.1`：接入 `reserveDeletion`、`workspace/session-stop` / `workspace/session-deleted`、`side` 子会话级联、`capabilities().delete` & `kind` 检测，修复 `remote.session` → `remote:desktopFiles.open` 破坏性变更，并注册 `settings.section.icon` 导航图标）
 
 本文件记录已确认的架构决策、精简边界与验证基线。下次修改前先读这里，再查看 `OPTIMIZATION_PLAN.md`。
 
@@ -30,6 +30,13 @@ DeepSeek Harness 的轻量级会话清理插件，定位为**类网页端删除�
 - **Harness Worktree 与临时分支清理（[lib/worktrees.js](lib/worktrees.js)）**：读取日志中的 `plugin:worktree/created`（严格要求 `owned: true`、`seq >= inheritedEventCount`），校验 `repositoryRoot`、`.agents/worktrees` 池边界、symlink/Junction 与存活会话引用；干净工作树与已合并/0 提交 `dsh-*` 分支默认清理，并按需删除仅含 `*\n` `.gitignore` 的空池目录；脏工作树或未合并分支默认保留，需前端显式勾选 `forceDirtyWorktrees: true` 才会强删；**绝不触碰主仓库 `.git/`**。
 - **回退快照清理**：删除主会话与子代理时同步移除 `<DSH_HOME>/rewind-snapshots/<sessionId>`（检验防穿越与 symlink）。
 - **SQLite 持久化后端防呆**：检测到 `SqliteSessionPersistence` 或 `<sessions>/.segments/sessions.sqlite` 时，`list` 返回 `unsupportedBackend: 'sqlite'`，`prepare`/`scan-orphans`/`clean-orphans` 拒绝执行并返回 `409 sqlite-backend-unsupported`。
+
+## 2.2.0 新增适配（DeepSeek Harness `0.4.0-rc.1`）
+
+- **Client 远程命名空间迁移**：Cordis 4.3（`0.4.0`）将 `remote.session` 改为 `remote:session` 且将 `openWorkspacePath` 移至 `remote:desktopFiles`（`desktopFiles.open({ path }, signal)`）。顶层 `inject` 精简为 `['slots', 'locale', 'sessions']`，按需通过可选 `ctx.inject(['remote', 'remote:desktopFiles'])`（旧版回退 `['remote', 'remote.session']`）打开工作区目录；同时注册 `settings.section.icon`（`id: 'session-cleaner'`）。
+- **Host 官方删除协议与生命周期事件**：通过 `persistenceCapabilities(ctx)` / `supportsNativeDeletion(ctx)` 检测 `sessionPersistence.capabilities().delete === true` 与 `reserveDeletion(id)`（并优先读取 `sessionPersistence.kind`）；删除前派发 `workspace/session-stop`（10s 超时保护），删除日志时优先调用 `reserveDeletion(id)` → `delete()` → `release()`（原子重命名清理并同步刷新 `coldLogMemo`/`listedHeaders`），记账完成后派发 `workspace/session-deleted`。若未来 SQLite 后端实现 `capabilities().delete === true` + `reserveDeletion`，自动无缝支持；`delete: false` 时安全拒绝并返回 `409`。
+- **`side` 子会话级联**：与 `0.4.0` `collectDeletionSet` 对齐，`collectSubagentDescendants`、`hasLiveSubagentChain`、`buildOrphanScan` 同步级联 `origin === 'subagent' || origin === 'side'`（绝不级联用户手动分叉）。
+- **`finalizePending` 兜底强化**：兼容 `0.3+/0.4+` 对缺失日志 ID 过滤 `workspace.sessionIds` 的行为，遍历各工作区调用幂等 `detachSession(id)` 并补一次 `forceDomainDelete: true` 检查点清理。
 
 ## 2.1.1 新增修复（归档后立即删除零残留）
 
@@ -77,9 +84,9 @@ DeepSeek Harness 的轻量级会话清理插件，定位为**类网页端删除�
 ## 验证基线
 
 ```text
-npm test -> 36 项通过（1 个测试组 + 35 个子用例），0 失败，0 跳过
+npm test -> 40 项通过（1 个测试组 + 39 个子用例），0 失败，0 跳过
 node --check lib/worktrees.js / index.js / client.js / test/cleanup.test.mjs -> 通过
-npm pack --dry-run -> 10 个文件（dsh-session-cleaner-thao712@2.1.1）
+npm pack --dry-run -> 10 个文件（dsh-session-cleaner-thao712@2.2.0）
 git diff --check -> 通过
 ```
 

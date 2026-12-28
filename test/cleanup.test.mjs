@@ -1155,15 +1155,17 @@ test('session cleaner v2 regressions', async (t) => {
       sessions: { list: sessionsStore },
       get(name) { return name === 'sessions' ? baseCtx.sessions : undefined },
       inject(deps, fn) {
-        assert.deepEqual([...deps], ['contextMenus', 'workspaces'])
-        fn({
-          ...baseCtx,
-          contextMenus: {
-            register(def) { registeredMenu = def; return () => {} },
-            notify() {},
-          },
-          workspaces: { list: workspacesStore },
-        })
+        const list = [...deps]
+        if (list.length === 2 && list[0] === 'contextMenus' && list[1] === 'workspaces') {
+          fn({
+            ...baseCtx,
+            contextMenus: {
+              register(def) { registeredMenu = def; return () => {} },
+              notify() {},
+            },
+            workspaces: { list: workspacesStore },
+          })
+        }
       },
     }
 
@@ -1172,6 +1174,7 @@ test('session cleaner v2 regressions', async (t) => {
     assert.equal(registeredMenu.target, 'session')
     assert.equal(registeredMenu.order, 650)
     assert.ok(registeredSlots.some((entry) => entry.meta.name === 'settings.section'))
+    assert.ok(registeredSlots.some((entry) => entry.meta.name === 'settings.section.icon' && entry.meta.id === 'session-cleaner'))
     assert.ok(registeredSlots.some((entry) => entry.meta.name === 'contextMenu.icon' && entry.meta.key === 'session-cleaner.delete'))
     assert.ok(registeredSlots.some((entry) => entry.meta.name === 'shell.overlay' && entry.meta.id === 'session-cleaner.quick-delete'))
 
@@ -1948,7 +1951,7 @@ test('session cleaner v2 regressions', async (t) => {
 
     const allowed = new Set([
       'agents', 'connection', 'effect', 'fiber', 'get', 'logger',
-      'reflect', 'registry', 'sessionPersistence', 'sessionQuery',
+      'parallel', 'reflect', 'registry', 'sessionPersistence', 'sessionQuery',
       'sessions', 'storageDomain', 'webServer', 'workspaceRegistry',
     ])
     const callerFiber = { _disposables: [] }
@@ -2099,6 +2102,378 @@ test('session cleaner v2 regressions', async (t) => {
     } finally {
       await dbHarness.cleanup()
     }
+  })
+
+  await t.test('0.4.0 native reserveDeletion, workspace/session-stop, and workspace/session-deleted work cleanly', async () => {
+    const id = nextId()
+    const digest = '9'.repeat(64)
+    const lifecycleEvents = []
+    let reservedId = null
+    let deleteCalled = false
+    let releaseCalled = false
+
+    const harness = await makeHarness({
+      id,
+      projection: true,
+      spillRoot: true,
+      events: [attachmentEvent(`sha256:${digest}`)],
+      wrapCtx(ctx) {
+        const origPersistence = ctx.sessionPersistence
+        ctx.sessionPersistence = {
+          kind: 'jsonl',
+          root: origPersistence.root,
+          list: () => origPersistence.list(),
+          open: (...args) => origPersistence.open(...args),
+          capabilities() { return { delete: true } },
+          async reserveDeletion(sessionId) {
+            lifecycleEvents.push(`reserve:${sessionId}`)
+            reservedId = sessionId
+            return {
+              async delete() {
+                lifecycleEvents.push(`delete:${sessionId}`)
+                deleteCalled = true
+                await rm(harness.sessionDir, { recursive: true, force: true })
+              },
+              async release() {
+                lifecycleEvents.push(`release:${sessionId}`)
+                releaseCalled = true
+              },
+            }
+          },
+        }
+        ctx.parallel = async (eventName, payload) => {
+          lifecycleEvents.push(`event:${eventName}:${payload.sessionIds.join(',')}`)
+        }
+        return ctx
+      },
+    })
+    try {
+      const attPath = join(harness.home, 'attachments', 'v1', 'objects', '99', digest)
+      await mkdir(join(harness.home, 'attachments', 'v1', 'objects', '99'), { recursive: true })
+      await writeFile(attPath, 'att-bytes')
+
+      const spillDir = join(harness.spillRoot, spillHashDir(id))
+      await mkdir(spillDir, { recursive: true })
+      await writeFile(join(spillDir, 'spill.txt'), 'spill-data')
+
+      const rewindDir = join(harness.home, 'rewind-snapshots', id)
+      await mkdir(rewindDir, { recursive: true })
+      await writeFile(join(rewindDir, 'snap.json'), '{}')
+
+      const prepared = await harness.call('prepare', { ids: [id] })
+      assert.equal(prepared.ok, true)
+      const deleted = await harness.call('delete', {
+        ids: [id],
+        confirmToken: prepared.value.confirmToken,
+        confirmed: true,
+      })
+      assert.equal(deleted.ok, true)
+      assert.equal(reservedId, id)
+      assert.equal(deleteCalled, true)
+      assert.equal(releaseCalled, true)
+      assert.equal(deleted.value.logs.removed, 1)
+      assert.ok(deleted.value.logs.bytes > 0)
+      assert.equal(deleted.value.projection.removed, 1)
+      assert.equal(deleted.value.attachments.removed, 1)
+      assert.equal(deleted.value.spills.removed, 1)
+      assert.equal(deleted.value.rewind.removed, 1)
+
+      const stopIdx = lifecycleEvents.indexOf(`event:workspace/session-stop:${id}`)
+      const reserveIdx = lifecycleEvents.indexOf(`reserve:${id}`)
+      const deleteIdx = lifecycleEvents.indexOf(`delete:${id}`)
+      const releaseIdx = lifecycleEvents.indexOf(`release:${id}`)
+      const deletedIdx = lifecycleEvents.indexOf(`event:workspace/session-deleted:${id}`)
+      assert.ok(stopIdx >= 0 && stopIdx < reserveIdx)
+      assert.ok(reserveIdx < deleteIdx && deleteIdx < releaseIdx)
+      assert.ok(deletedIdx > releaseIdx)
+
+      await assert.rejects(access(harness.sessionDir), /ENOENT/)
+      await assert.rejects(access(attPath), /ENOENT/)
+      await assert.rejects(access(spillDir), /ENOENT/)
+      await assert.rejects(access(rewindDir), /ENOENT/)
+    } finally {
+      await harness.cleanup()
+    }
+  })
+
+  await t.test('cascades origin: side descendants alongside subagent while protecting user forks and scanning orphan side sessions', async () => {
+    const parentId = nextId()
+    const sideId = nextId()
+    const forkId = nextId()
+    const orphanSideId = nextId()
+    const deletedParentId = nextId()
+
+    const harness = await makeHarness({
+      id: parentId,
+      sessionIds: [parentId, forkId],
+      archivedIds: [parentId],
+      snapshots: [
+        { header: { id: parentId, cwd: tmpdir(), createdAt: Date.now() - 5000 }, revision: 'r1', sizeBytes: 100 },
+        { header: { id: sideId, cwd: tmpdir(), createdAt: Date.now() - 4000, origin: 'side', parentSession: parentId }, revision: 'r2', sizeBytes: 40 },
+        { header: { id: forkId, cwd: tmpdir(), createdAt: Date.now() - 3000, origin: 'user', parentSession: parentId }, revision: 'r3', sizeBytes: 60 },
+        { header: { id: orphanSideId, cwd: tmpdir(), createdAt: Date.now() - 2000, origin: 'side', parentSession: deletedParentId }, revision: 'r4', sizeBytes: 30 },
+      ],
+    })
+    for (const sid of [sideId, forkId, orphanSideId]) {
+      const dir = join(harness.home, 'sessions', '--test--', sid)
+      await mkdir(dir, { recursive: true })
+      await writeFile(join(dir, 'session.v4.jsonl.zstd'), 'payload')
+      harness.sessionDirs.set(sid, dir)
+    }
+    try {
+      const scanned = await harness.call('scan-orphans')
+      assert.equal(scanned.ok, true)
+      assert.equal(scanned.value.categories.orphanSubagents.count, 1)
+
+      const prepared = await harness.call('prepare', { ids: [parentId] })
+      assert.equal(prepared.ok, true)
+      assert.deepEqual(prepared.value.subagents.map((s) => s.id), [sideId])
+
+      const deleted = await harness.call('delete', {
+        ids: [parentId],
+        confirmToken: prepared.value.confirmToken,
+        confirmed: true,
+      })
+      assert.equal(deleted.ok, true)
+      assert.equal(deleted.value.subagents.removed, 1)
+      await assert.rejects(access(harness.sessionDirs.get(parentId)), /ENOENT/)
+      await assert.rejects(access(harness.sessionDirs.get(sideId)), /ENOENT/)
+      await access(harness.sessionDirs.get(forkId))
+      await access(harness.sessionDirs.get(orphanSideId))
+    } finally {
+      await harness.cleanup()
+    }
+  })
+
+  await t.test('0.4.0 sqlite kind with delete:false rejects safely while native-delete sqlite deletes via reserveDeletion', async () => {
+    const blockedHarness = await makeHarness({
+      wrapCtx(ctx) {
+        const orig = ctx.sessionPersistence
+        ctx.sessionPersistence = {
+          kind: 'sqlite',
+          root: orig.root,
+          list: () => orig.list(),
+          open: (...args) => orig.open(...args),
+          capabilities() { return { delete: false } },
+          async reserveDeletion() { throw new Error('unsupported') },
+        }
+        return ctx
+      },
+    })
+    try {
+      const list = await blockedHarness.call('list')
+      assert.equal(list.ok, true)
+      assert.equal(list.value.unsupportedBackend, 'sqlite')
+      const prepared = await blockedHarness.call('prepare', { ids: [blockedHarness.id] })
+      assert.equal(prepared.ok, false)
+      assert.equal(prepared.error.code, 'sqlite-backend-unsupported')
+    } finally {
+      await blockedHarness.cleanup()
+    }
+
+    const nativeSqlId = nextId()
+    let deletedViaReservation = false
+    const nativeSqlHarness = await makeHarness({
+      id: nativeSqlId,
+      skipSessionDirs: [nativeSqlId],
+      snapshots: [{ header: { id: nativeSqlId, cwd: tmpdir(), createdAt: Date.now() - 1000 }, revision: 'r1', sizeBytes: 512 }],
+      wrapCtx(ctx) {
+        const orig = ctx.sessionPersistence
+        ctx.sessionPersistence = {
+          kind: 'sqlite',
+          root: orig.root,
+          list: () => orig.list(),
+          open: (...args) => orig.open(...args),
+          capabilities() { return { delete: true } },
+          async reserveDeletion(sid) {
+            return {
+              async delete() {
+                assert.equal(sid, nativeSqlId)
+                deletedViaReservation = true
+              },
+              async release() {},
+            }
+          },
+        }
+        return ctx
+      },
+    })
+    try {
+      const list = await nativeSqlHarness.call('list')
+      assert.equal(list.ok, true)
+      assert.equal(list.value.sessions.length, 1)
+      const prepared = await nativeSqlHarness.call('prepare', { ids: [nativeSqlId] })
+      assert.equal(prepared.ok, true)
+      assert.equal(prepared.value.sessions[0].logMissing, false)
+      assert.equal(prepared.value.sessions[0].logBytes, 512)
+      const deleted = await nativeSqlHarness.call('delete', {
+        ids: [nativeSqlId],
+        confirmToken: prepared.value.confirmToken,
+        confirmed: true,
+      })
+      assert.equal(deleted.ok, true)
+      assert.equal(deletedViaReservation, true)
+      assert.equal(deleted.value.logs.removed, 1)
+      assert.equal(deleted.value.logs.bytes, 512)
+      assert.equal(nativeSqlHarness.archived.has(nativeSqlId), false)
+    } finally {
+      await nativeSqlHarness.cleanup()
+    }
+  })
+
+  await t.test('client.js activates under Harness 0.4.0 strict contract (no remote.session) and opens folders via remote:desktopFiles', async () => {
+    const code = await readFile(new URL('../client.js', import.meta.url), 'utf8')
+    const folderPath = 'D:\\demo\\project-output'
+    let loaded
+    const sandbox = {
+      window: { __ModuleLoader__: { load(entry) { loaded = entry } } },
+      console,
+      AbortController,
+      AbortSignal,
+      URL,
+      TextDecoder,
+      setTimeout,
+      clearTimeout,
+      fetch: async () => ({
+        status: 200,
+        headers: { get() { return 'application/json' } },
+        async json() {
+          return {
+            ok: true,
+            value: {
+              sessions: [{
+                id: 'session-00000000-0000-4000-8000-000000000999',
+                title: 'Demo',
+                cwd: folderPath,
+                createdAt: Date.now(),
+                sizeBytes: 128,
+                eventCount: 2,
+                live: false,
+                open: false,
+                missing: false,
+                workspace: { title: 'Demo WS', path: folderPath },
+              }],
+              pendingIds: [],
+              totalBytes: 128,
+            },
+          }
+        },
+      }),
+    }
+    vm.runInNewContext(code, sandbox)
+
+    const states = []
+    const refs = []
+    const effects = []
+    let stateIdx = 0
+    let refIdx = 0
+    let effectIdx = 0
+    const reactStub = {
+      Fragment: Symbol.for('react.fragment'),
+      createElement: (type, props, ...children) => ({ type, props: props || {}, children }),
+      useCallback: (fn) => fn,
+      useMemo: (fn) => fn(),
+      useRef: (v) => {
+        const i = refIdx++
+        if (!(i in refs)) refs[i] = { current: v }
+        return refs[i]
+      },
+      useState: (v) => {
+        const i = stateIdx++
+        if (!(i in states)) states[i] = typeof v === 'function' ? v() : v
+        return [states[i], (next) => { states[i] = typeof next === 'function' ? next(states[i]) : next }]
+      },
+      useEffect: (fn) => {
+        const i = effectIdx++
+        if (!(i in effects)) effects[i] = fn
+      },
+    }
+    const mod = loaded.factory((specifier) => {
+      if (specifier === 'react') return reactStub
+      throw new Error(`module not found: ${specifier}`)
+    })
+    assert.equal(mod.inject.includes('remote.session'), false)
+    assert.deepEqual([...mod.inject], ['slots', 'locale', 'sessions'])
+
+    const openCalls = []
+    const registeredSlots = []
+    const allowed = new Set(['effect', 'locale', 'slots', 'sessions', 'inject', 'get'])
+    const rawCtx = {
+      effect(fn) { fn(); return () => {} },
+      locale: {
+        register() { return () => {} },
+        bind() { return (key) => key },
+        subscribe() { return () => {} },
+      },
+      slots: {
+        inject(name, fn) { fn(); return () => {} },
+        register(meta, component) { registeredSlots.push({ meta, component }); return () => {} },
+      },
+      sessions: {
+        list: { getSnapshot() { return { byId: {} } }, subscribe() { return () => {} } },
+      },
+      get() { return undefined },
+      inject(deps, fn) {
+        const list = [...deps]
+        if (list.includes('remote:desktopFiles')) {
+          fn({
+            remote: {
+              desktopFiles: {
+                async open(req, signal) {
+                  openCalls.push({ req, hasSignal: signal instanceof AbortSignal })
+                  return { ok: true, value: { opened: true } }
+                },
+              },
+            },
+            effect(e) { e(); return () => {} },
+          })
+        }
+      },
+    }
+    const strictCtx = new Proxy(rawCtx, {
+      get(obj, prop, receiver) {
+        if (typeof prop === 'string' && !allowed.has(prop)) {
+          throw new Error(`cannot get property "${prop}" without inject`)
+        }
+        return Reflect.get(obj, prop, receiver)
+      },
+    })
+
+    mod.apply(strictCtx)
+    const section = registeredSlots.find((s) => s.meta.name === 'settings.section')
+    const icon = registeredSlots.find((s) => s.meta.name === 'settings.section.icon' && s.meta.id === 'session-cleaner')
+    assert.ok(section)
+    assert.ok(icon)
+
+    const renderPage = () => {
+      stateIdx = 0
+      refIdx = 0
+      effectIdx = 0
+      return section.component()
+    }
+    renderPage()
+    for (const fn of effects) {
+      if (typeof fn === 'function') fn()
+    }
+    await new Promise((resolve) => setTimeout(resolve, 40))
+    const tree = renderPage()
+
+    let folderButton = null
+    const findFolder = (node) => {
+      if (!node || typeof node !== 'object' || folderButton) return
+      if (Array.isArray(node)) { node.forEach(findFolder); return }
+      if (typeof node.type === 'function' && node.type.name === 'FolderButton') {
+        folderButton = node
+        return
+      }
+      if (Array.isArray(node.children)) node.children.forEach(findFolder)
+    }
+    findFolder(tree)
+    assert.ok(folderButton, 'expected FolderButton in rendered CleanupPage')
+    await folderButton.props.onClick()
+    assert.equal(openCalls.length, 1)
+    assert.equal(openCalls[0].req.path, folderPath)
+    assert.equal(openCalls[0].hasSignal, true)
   })
 
   await t.test('SQLite persistence backend is rejected safely without mutating files', async () => {

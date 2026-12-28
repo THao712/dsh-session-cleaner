@@ -850,14 +850,15 @@ window.__ModuleLoader__.load({
       return h('span', { style: { ...STYLE.badge, ...(extra || {}) } }, text)
     }
 
-    function TrashIcon() {
+    function TrashIcon(props) {
+      const size = typeof props?.size === 'number' ? props.size : 16
       const primitives = getPrimitives()
       if (primitives && typeof primitives.IconTrashOutlineRegular === 'function') {
-        return h(primitives.IconTrashOutlineRegular, null)
+        return h(primitives.IconTrashOutlineRegular, { size })
       }
       return h(
         'svg',
-        { width: 16, height: 16, viewBox: '0 0 24 24', fill: 'none', 'aria-hidden': 'true', focusable: 'false' },
+        { width: size, height: size, viewBox: '0 0 24 24', fill: 'none', 'aria-hidden': 'true', focusable: 'false' },
         h('path', { d: 'M4 7h16', stroke: 'currentColor', strokeWidth: 1.7, strokeLinecap: 'round' }),
         h('path', { d: 'M9.5 4h5a1 1 0 0 1 1 1v2h-7V5a1 1 0 0 1 1-1z', stroke: 'currentColor', strokeWidth: 1.7, strokeLinejoin: 'round' }),
         h('path', { d: 'M6.5 7l1 12a1.8 1.8 0 0 0 1.8 1.6h5.4a1.8 1.8 0 0 0 1.8-1.6l1-12', stroke: 'currentColor', strokeWidth: 1.7, strokeLinejoin: 'round' }),
@@ -872,6 +873,22 @@ window.__ModuleLoader__.load({
       const deferredStore = createStore(new Set())
       const quickDeleteStore = createStore(null)
       const deletedListeners = new Set()
+      const folderRemotes = { desktopFiles: null, legacySession: null }
+
+      if (typeof ctx.inject === 'function') {
+        ctx.inject(['remote', 'remote:desktopFiles'], (scope) => {
+          folderRemotes.desktopFiles = scope.remote?.desktopFiles ?? null
+          scope.effect(() => () => {
+            folderRemotes.desktopFiles = null
+          }, 'session-cleaner: desktopFiles remote')
+        })
+        ctx.inject(['remote', 'remote.session'], (scope) => {
+          folderRemotes.legacySession = scope.remote?.session ?? null
+          scope.effect(() => () => {
+            folderRemotes.legacySession = null
+          }, 'session-cleaner: legacy session remote')
+        })
+      }
 
       const addDeferredIds = (ids) => {
         if (!Array.isArray(ids) || ids.length === 0) return
@@ -1637,14 +1654,20 @@ window.__ModuleLoader__.load({
           setOpenError(null)
           let lastMessage = t('openFolderFailed', { message: 'open failed' })
           try {
-            const sessionRemote = ctx.remote?.session
-            if (sessionRemote === undefined || typeof sessionRemote.openWorkspacePath !== 'function') {
-              lastMessage = t('openFolderFailed', { message: 'session remote unavailable' })
+            const desktopFiles = folderRemotes.desktopFiles ?? (typeof ctx.get === 'function' ? ctx.get('remote:desktopFiles') : null)
+            const legacySession = folderRemotes.legacySession ?? (typeof ctx.get === 'function' ? ctx.get('remote.session') : null)
+            const useDesktopFiles = desktopFiles !== null && desktopFiles !== undefined && typeof desktopFiles.open === 'function'
+            const useLegacySession = legacySession !== null && legacySession !== undefined && typeof legacySession.openWorkspacePath === 'function'
+            if (!useDesktopFiles && !useLegacySession) {
+              lastMessage = t('openFolderFailed', { message: 'desktopFiles remote unavailable' })
             } else {
               for (const path of [...new Set(paths)]) {
                 try {
-                  const result = await sessionRemote.openWorkspacePath({ path }, new AbortController().signal)
-                  if (result && (result.ok === true || result.opened === true)) return
+                  const signal = new AbortController().signal
+                  const result = useDesktopFiles
+                    ? await desktopFiles.open({ path }, signal)
+                    : await legacySession.openWorkspacePath({ path }, signal)
+                  if (result && (result.opened === true || result.ok === true)) return
                   if (result?.error?.message) lastMessage = result.error.message
                 } catch (error) {
                   lastMessage = messageOf(error)
@@ -2071,6 +2094,11 @@ window.__ModuleLoader__.load({
         label: () => t('navLabel'),
       }, CleanupPage))
 
+      ctx.slots.inject('settings.section.icon', () => ctx.slots.register({
+        name: 'settings.section.icon',
+        id: 'session-cleaner',
+      }, TrashIcon))
+
       /* 2. Sidebar `...` / right-click context menu shortcut (archived Sessions only) */
       if (typeof ctx.inject === 'function') {
         ctx.inject(['contextMenus', 'workspaces'], (scope) => {
@@ -2125,7 +2153,7 @@ window.__ModuleLoader__.load({
     }
 
     return {
-      inject: ['slots', 'locale', 'remote', 'remote.session', 'sessions'],
+      inject: ['slots', 'locale', 'sessions'],
       apply,
     }
   },

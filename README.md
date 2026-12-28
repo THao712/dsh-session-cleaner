@@ -2,21 +2,21 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
-A lightweight DeepSeek Harness plugin for permanently deleting archived conversations — just like deleting a chat on the web. Delete individual archived chats directly from the sidebar `...` menu, batch-clean them in **Settings → Session cleanup**, or clean historical orphan residuals and rebuildable image caches. Both entry points share one Host cleanup engine that thoroughly removes Harness-internal data (Session logs, descendant subagents, projection checkpoints, rewind snapshots, clean Harness Git worktrees & temporary `dsh-*` branches, exclusive attachments, spilled tool output, and archive bookkeeping) while **leaving every workspace deliverable (code, PDFs, documents, main `.git` history, and folders) completely untouched**.
+A lightweight DeepSeek Harness plugin for permanently deleting archived conversations — just like deleting a chat on the web. Delete individual archived chats directly from the sidebar `...` menu, batch-clean them in **Settings → Session cleanup**, or clean historical orphan residuals and rebuildable image caches. Compatible with Harness `0.4.0+` (`reserveDeletion`, `workspace/session-stop` / `workspace/session-deleted`, `remote:desktopFiles.open`, `settings.section.icon`, and `side`-session cascade) while remaining backward-compatible with older releases. Both entry points share one Host cleanup engine that thoroughly removes Harness-internal data (Session logs, descendant subagents and side conversations, projection checkpoints, rewind snapshots, clean Harness Git worktrees & temporary `dsh-*` branches, exclusive attachments, spilled tool output, and archive bookkeeping) while **leaving every workspace deliverable (code, PDFs, documents, main `.git` history, and folders) completely untouched**.
 
-一个精简的 DeepSeek Harness 插件：支持在侧边栏已归档对话的 **「…」菜单** 快捷删除、在 **设置 → 会话清理** 批量删除，以及按需清理历史孤儿残留与可重建图片缓存；所有入口共用同一套清理引擎，彻底清除对话自身数据与运行期 Git/快照痕迹，**绝不触碰工作区内的代码、PDF、文档与主仓库 `.git` 等任何产出**。
+一个精简的 DeepSeek Harness 插件：支持在侧边栏已归档对话的 **「…」菜单** 快捷删除、在 **设置 → 会话清理** 批量删除，以及按需清理历史孤儿残留与可重建图片缓存；已完整适配 Harness **`0.4.0+`**（接入官方 `reserveDeletion` 删除锁、`workspace/session-stop` / `workspace/session-deleted` 事件、`remote:desktopFiles.open`、`settings.section.icon` 与 `side` 子会话级联，并向下兼容旧版），所有入口共用同一套清理引擎，彻底清除对话自身数据与运行期 Git/快照痕迹，**绝不触碰工作区内的代码、PDF、文档与主仓库 `.git` 等任何产出**。
 
 ## 删除范围与产出保护
 
 对每个被删除的已归档会话，插件会彻底清理：
 
-1. **会话日志与子代理子树**：`<DSH_HOME>/sessions/<项目目录>/<会话ID>/`（当前与历史格式日志及锁文件，删空后顺带移除空的项目目录），并自动级联清理该对话派生的全部 `origin === 'subagent'` 子孙子代理会话（不级联用户手动分叉的独立对话）。
+1. **会话日志与派生子树**：`<DSH_HOME>/sessions/<项目目录>/<会话ID>/`（在 Harness `0.4.0+` 优先通过 `sessionPersistence.reserveDeletion(id)` 执行原子重命名、释放写锁并同步清理内存缓存 `coldLogMemo` / `listedHeaders`；旧版直接移除目录及空项目目录），并自动级联清理该对话派生的全部 `origin === 'subagent'` 与 `origin === 'side'` 子孙会话（不级联用户手动分叉的独立对话）。
 2. **投影检查点**：`<DSH_HOME>/storages/session_projcache/sessions/<会话ID>.json` 及 `.json.bak.*` 备份文件，并同步移除 `session_projcache` 存储域内存缓存。
 3. **`dsh-rewind-plugin` 回退快照**：同步移除主会话及子代理对应的 `<DSH_HOME>/rewind-snapshots/<会话ID>/` 快照备份目录。
 4. **Harness Git Worktree 与临时分支**：清理该对话自己创建的（`owned: true`）且未被其他存活会话/分叉引用的 Harness 工作树（`<repo>/.agents/worktrees/<name>` 检出及其 `.git` 指针、`.git/worktrees/<name>` 管理登记与已合并/无新增提交的 `dsh-*` 分支；池目录清空时连带移除空 `.agents/worktrees` 与自动 `.gitignore`）。含未提交/未跟踪改动的工作树或未合并分支默认保留，需在确认弹窗显式勾选才会强制移除。
 5. **仅被该对话树引用的附件**：`<DSH_HOME>/attachments/v1/{objects,file-objects,files}/...`。删除前会扫描其余所有会话（包含已加载会话的实时事件），仅被当前被删主对话及其子代理引用的附件会一并清除；仍被其他会话引用的附件自动保留，其余会话日志不可读时保守保留。
 6. **会话的工具输出溢出目录**：`spillStore.root` 与系统临时目录 `dsh-spill-*` 下以 `session-<sha256(id)[0..12]>` 命名的目录。
-7. **工作区与归档记账 + 搜索索引**：删除前若会话仍处于已打开但空闲状态，会自动通过 `agentLoop` 生命周期卸载内存中的会话与 Agent 并串行清理 `session_projcache` 的 `detach` 写入，使侧边栏**立即移除无需重启**；随后从工作区 `sessionIds`、归档集合与置顶集合中移除并后台触发搜索索引对账。仅当卸载不可用或失败时，才回退写入 `<DSH_HOME>/session-cleaner-pending.json` 并在下次启动自动收尾，避免产生“未分组”幽灵。
+7. **工作区与归档记账 + 生命周期事件 + 搜索索引**：删除前若可用会派发 `workspace/session-stop` 通知后台任务（Jobs/定时任务/受管子代理）停止；若会话仍处于已打开但空闲状态，会自动通过 `agentLoop` 生命周期卸载内存中的会话与 Agent 并串行清理 `session_projcache` 的 `detach` 写入，使侧边栏**立即移除无需重启**；随后从工作区 `sessionIds`、归档集合与置顶集合中移除，派发 `workspace/session-deleted` 并后台触发搜索索引对账。仅当卸载不可用或失败时，才回退写入 `<DSH_HOME>/session-cleaner-pending.json` 并在下次启动自动收尾，避免产生“未分组”幽灵。
 
 ### 孤儿残留与可重建缓存维护（仅设置页）
 
@@ -38,7 +38,7 @@ A lightweight DeepSeek Harness plugin for permanently deleting archived conversa
 - **仅处理已归档会话**：主对话或其任意子孙子代理仍在运行（`status === 'running'`）时拒绝删除；已打开但空闲的会话会在删前自动卸载并立即完成记账（若运行时无法卸载，则回退延迟到下次启动自动收尾）。
 - **Host 权威校验**：浏览器只提交会话 ID、可选的 `forceDirtyWorktrees` 开关或维护分类与单次确认指令，不提交任何文件路径；所有待删除路径均由 Host 按白名单规则推导，并校验 `isSafeSessionId`、目录归属与 symlink/Junction 祖先。
 - **Worktree 安全护栏**：严格校验 `repositoryRoot`、`git rev-parse --show-toplevel`、非主检出登记与 `.agents/worktrees` 池边界；共享 worktree、锁定 worktree、继承自父分叉（`owned: false`）的 worktree 以及主分支 `main`/`master` 均受到保护；脏 worktree 与未合并分支默认保留，需显式二次勾选才会清理。
-- **SQLite 后端防呆**：若检测到当前 profile 启用了 `.segments/sessions.sqlite`（`SqliteSessionPersistence`），直接返回只读提示并禁止破坏性操作。
+- **持久化后端能力检测**：优先读取 `sessionPersistence.kind` 与 `capabilities().delete`；当后端（如 Harness `0.4.0` 当前版本的 SQLite 存储 `.segments/sessions.sqlite`）声明 `delete: false` 时安全拒绝并给出只读提示，避免半删。一旦未来后端支持 `capabilities().delete === true` 与 `reserveDeletion`，即可原生兼容。
 - **严格删除顺序**：先校验日志目录（区分 `ENOENT` 缺失与 `EACCES`/`EPERM`/I/O 不可读）并先删主对话再删子代理；主对话失败时跳过子代理并保护其全部关联资源；批量部分失败时存活会话引用的附件、溢出目录、快照与工作树均自动保留。
 - **一次性确认 token**：`prepare` 与 `scan-orphans` 均签发短期单次 `confirmToken`，绑定会话/子代理/检查点/附件/溢出/快照/工作树或分类快照指纹；执行时在跨进程锁（`<DSH_HOME>/session-cleaner.lock`）内复核，任何变更立即失效拦截。
 - **延迟收尾防误删**：下次启动执行 `finalizePending()` 前会先核查日志是否重新出现；若日志存在，则取消延迟收尾，保护恢复或新建的日志。
@@ -76,8 +76,8 @@ dsh plugin --profile <profile> add https://github.com/THao712/dsh-session-cleane
   - `delete`：在进程内队列与跨进程清理锁内复核指纹并执行删除（支持可选 `forceDirtyWorktrees: true`）。
   - `scan-orphans`：只读扫描 7 类孤儿残留与可重建缓存，签发分类确认 `confirmToken`。支持传入 `stream: true` 以 NDJSON 实时流式推送各扫描阶段进度与计数。
   - `clean-orphans`：核对所选分类指纹并在清理锁内执行精准维护清理。
-- Client：[client.js](client.js) 同时注册：
-  - `settings.section`（id `session-cleaner`）：批量清理设置页与孤儿维护卡片；
+- Client：[client.js](client.js) 顶层仅依赖 `['slots', 'locale', 'sessions']`，按需通过可选 `ctx.inject` 适配 Harness `0.4.0` 的 `remote:desktopFiles.open`（旧版回退 `remote.session.openWorkspacePath`），并同时注册：
+  - `settings.section` + `settings.section.icon`（id `session-cleaner`）：带专属垃圾桶导航图标的批量清理设置页与孤儿维护卡片；
   - `contextMenus`（`target: 'session'`、`order: 650`、`afterContent: true`、`danger: true`）+ `contextMenu.icon` + `shell.overlay`：侧边栏已归档对话的「…」快捷删除入口与懒加载 `@deepseek-ai/dsh-client-ui-primitives` 原生确认弹窗。
 
 ## 已知边界
